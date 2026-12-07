@@ -2,8 +2,6 @@
 
 A zero-dependency Python TUI to inspect, toggle, delete, and share MCP servers, skills, agents, and plugins across AI coding CLIs: Claude Code, Codex, Antigravity (`agy`), and Pi.
 
-https://github.com/user-attachments/assets/a5162b06-39d4-4bd2-b596-c839af0ef029
-
 ![agent-share listing assets across four CLIs](docs/screenshot-main.png)
 
 ![Sharing an MCP server to Codex and Pi](docs/screenshot-share.png)
