@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+"""agent-share: inspect, toggle, delete and share AI CLI assets from one TUI."""
+
+import argparse
 import json
 import os
 import re
@@ -6,831 +9,721 @@ import shlex
 import shutil
 import subprocess
 import sys
-from typing import Any, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from manager import (
-    apply_action,
-    cli_specs,
+    HARNESSES,
+    KINDS,
+    ActionError,
     compact_resource_location,
     inventory,
-    logical_resource_keys,
     matching_resources,
-    normalized_name,
-    require_cli,
+    remove_resources,
+    repair_link,
+    set_enabled,
     tool_display_name,
-    transfer_destination,
+    transfer,
+    transfer_preview,
 )
-from utils import compact_path, get_key
+from utils import ConfigError, compact_path, get_key
 
-CLEAR_SCREEN, HIDE_CURSOR, SHOW_CURSOR = "\x1b[2J\x1b[H", "\x1b[?25l", "\x1b[?25h"
-KIND_FILTERS, SORT_MODES = (
-    ["all", "mcp", "skill", "agent", "plugin"],
-    ["cli", "kind", "name", "state"],
-)
+KIND_FILTERS = ["all"] + KINDS
+SORT_MODES = ["name", "kind", "cli", "state"]
+ALT_SCREEN_ON, ALT_SCREEN_OFF = "\x1b[?1049h", "\x1b[?1049l"
+HIDE_CURSOR, SHOW_CURSOR = "\x1b[?25l", "\x1b[?25h"
+SHORT_NAMES = {cls.id: cls.short for cls in HARNESSES}
+BROKEN_HINT = "Broken links can't be {action}; press f to repair or d to delete."
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
-
-def numbered_key(key_name: str) -> bool:
-    return bool(key_name and re.match(r"^[1-9]$", key_name))
-
-
-def cycle_cli_filter(inventory_data: dict, current: str, delta=1) -> str:
-    return (lambda ids: ids[(ids.index(current) + delta + len(ids)) % len(ids)])(
-        ["all"] + [c["id"] for c in inventory_data["clis"]]
-    )
-
-
-def cycle_kind_filter(current: str) -> str:
-    return KIND_FILTERS[(KIND_FILTERS.index(current) + 1) % len(KIND_FILTERS)]
-
-
-def cycle_sort(current: str) -> str:
-    return SORT_MODES[(SORT_MODES.index(current) + 1) % len(SORT_MODES)]
-
-
-def move_selection(cursor: int, delta: int, size: int) -> int:
-    return 0 if size <= 0 else (cursor + delta + size) % size
-
-
-def resource_matches(resource: dict, state: dict) -> bool:
-    query = state.get("searchQuery", "").strip().lower()
-    text = (
-        "\n".join(
-            str(resource.get(k, ""))
-            for k in ["cliId", "cliLabel", "kind", "name", "path", "sourcePath"]
-        )
-        + "\n"
-        + json.dumps(resource.get("details", {}))
-    ).lower()
-    return (
-        (state["cliFilter"] == "all" or resource["cliId"] == state["cliFilter"])
-        and (state["kindFilter"] == "all" or resource["kind"] == state["kindFilter"])
-        and (not query or query in text)
-    )
+HELP = [
+    ("↑ ↓  PgUp PgDn  Home End", "move"),
+    ("← →", "switch CLI tab"),
+    ("space", "mark / unmark row"),
+    ("ctrl+a", "mark all visible rows (again to clear)"),
+    ("enter", "share marked rows: pick which CLIs should have them"),
+    ("e", "enable / disable"),
+    ("d  delete", "delete (press twice to confirm)"),
+    ("f", "repair broken skill links (search “broken” to find them)"),
+    ("k", "cycle kind filter"),
+    ("s", "cycle sort"),
+    ("/  ctrl+f", "search"),
+    ("o", "open location in file manager"),
+    ("z", "open in $EDITOR"),
+    ("r", "rescan"),
+    ("esc", "clear marks / cancel"),
+    ("?", "toggle this help"),
+    ("q  ctrl+c", "quit"),
+]
 
 
-def rows_for_state(inventory_data: dict, state: dict) -> List[dict]:
-    return resource_rows(filtered_resources(inventory_data, state))
-
-
-def clamp_cursor(state: dict, inventory_data: dict):
-    state.__setitem__(
-        "cursor",
-        max(
-            0,
-            min(
-                state["cursor"], max(0, len(rows_for_state(inventory_data, state)) - 1)
-            ),
-        ),
-    )
-
-
-def selected_resources(inventory_data: dict, marked: set, fallback: Any) -> List[dict]:
-    selected = [r for r in inventory_data["resources"] if r["id"] in marked]
-    return selected or (
-        fallback if isinstance(fallback, list) else ([fallback] if fallback else [])
-    )
-
-
-def transfer_preview_path(resource: dict, target_id: str, options: dict) -> str:
-    try:
-        return compact_path(
-            transfer_destination(resource, require_cli(cli_specs(options), target_id))
-        )
-    except Exception:
-        return ""
-
-
-def close_transfer(state: dict):
-    state.update(
-        {"transferMode": False, "transferPaths": None, "transferCheckedTargets": set()}
-    )
-
-
-def transfer_result_message(transferred: int, removed: int, target_count: int) -> str:
-    return (
-        f"{', '.join(parts)} across {target_count} editor(s)."
-        if (
-            parts := ([f"transferred {transferred}"] if transferred else [])
-            + ([f"removed {removed}"] if removed else [])
-        )
-        else "Nothing changed."
-    )
-
-
-def remove_resources(resource_ids: List[str], options: dict) -> int:
-    for r_id in resource_ids:
-        apply_action({"resourceId": r_id, "type": "remove"}, options)
-    return len(resource_ids)
-
-
-def current_resources(inventory_data: dict, state: dict):
-    return (
-        rows[state["cursor"]]["resources"]
-        if state["cursor"] < len(rows := rows_for_state(inventory_data, state))
-        else None
-    )
-
-
-def _get_selected_from_state(inventory_data: dict, state: dict):
-    return selected_resources(
-        inventory_data, state["marked"], current_resources(inventory_data, state)
-    )
-
-
-def current_resource(inventory_data: dict, state: dict) -> Optional[dict]:
-    resources = current_resources(inventory_data, state)
-    return (
-        None
-        if not resources
-        else next((r for r in resources if r["cliId"] == state["cliFilter"]), None)
-        if state["cliFilter"] != "all"
-        else resources[0]
-    )
-
-
-def open_resource_location(inventory_data: dict, state: dict):
-    resource = current_resource(inventory_data, state)
-    if not resource:
-        state["message"] = "No resource selected."
-        return
-    path = resource["sourcePath"]
-    subprocess.Popen(
-        ["xdg-open", path if os.path.isdir(path) else os.path.dirname(path)],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    state["message"] = f"Opened {compact_path(path)}."
-
-
-def open_resource_in_editor(inventory_data: dict, state: dict):
-    resource = current_resource(inventory_data, state)
-    editor = os.environ.get("EDITOR") or os.environ.get("VISUAL")
-    if not resource:
-        state["message"] = "No resource selected."
-        return
-    if not editor:
-        state["message"] = "Set EDITOR or VISUAL to open files."
-        return
-    path = resource["sourcePath"]
-    subprocess.Popen([*shlex.split(editor), path], start_new_session=True)
-    state["message"] = f"Opened {compact_path(path)} in editor."
-
-
-def color_tool_text(value: str, tools: List[str], color: dict) -> str:
-    for tool in sorted(tools, key=len, reverse=True):
-        value = value.replace(tool, color["tool"](tool, tool))
-    return value
-
-
-def trim_cell(value: str, width: int) -> str:
-    return (
-        value.ljust(width)
-        if len(value) <= width
-        else (value[:width] if width <= 1 else f"{value[: width - 1]}…")
-    )
-
-
-def visible_page(
-    rows: List[dict], state: dict, height: int, search_visible: bool
-) -> Tuple[int, List[dict]]:
-    return (
-        start := max(
-            0,
-            min(
-                state["cursor"]
-                - (body_height := max(6, height - 14 - int(search_visible))) // 2,
-                max(0, len(rows) - body_height),
-            ),
-        )
-    ), rows[start : start + body_height]
-
-
-def default_state(msg=""):
+def default_state(message: str = "") -> dict:
     return {
         "cliFilter": "all",
-        "cursor": 0,
-        "deleteConfirmIds": set(),
         "kindFilter": "all",
+        "sortBy": "name",
+        "cursor": 0,
         "marked": set(),
-        "message": msg,
+        "message": message,
         "searchMode": False,
         "searchQuery": "",
-        "sortBy": "cli",
-        "transferCursor": 0,
-        "transferMode": False,
-        "transferPaths": None,
-        "transferCheckedTargets": set(),
+        "deleteConfirm": None,
+        "help": False,
+        "transfer": None,
     }
 
 
-def make_resource_row(resources: List[dict]) -> dict:
-    primary, enabled_values = resources[0], {r["enabled"] for r in resources}
+def cycle(options: List[str], current: str, delta: int = 1) -> str:
+    return options[(options.index(current) + delta) % len(options)] if current in options else options[0]
+
+
+def move(cursor: int, delta: int, size: int, wrap: bool = True) -> int:
+    if size <= 0:
+        return 0
+    if wrap and abs(delta) == 1:
+        return (cursor + delta) % size
+    return max(0, min(size - 1, cursor + delta))
+
+
+def resource_matches(res: dict, state: dict) -> bool:
+    if state["cliFilter"] != "all" and res["cliId"] != state["cliFilter"]:
+        return False
+    if state["kindFilter"] != "all" and res["kind"] != state["kindFilter"]:
+        return False
+    query = state["searchQuery"].strip().lower()
+    if not query:
+        return True
+    haystack = " ".join(
+        [res["name"], res["kind"], res["cliId"], res["cliLabel"], res["path"], res["scope"], json.dumps(res.get("details", {}))]
+        + (["broken"] if res.get("broken") else [])
+    ).lower()
+    return all(term in haystack for term in query.split())
+
+
+def make_row(resources: List[dict], home: Optional[str] = None) -> dict:
+    resources = sorted(resources, key=lambda r: (r["cliLabel"], r["scope"], r["path"]))
+    states = {r["enabled"] for r in resources}
+    first = resources[0]
     return {
-        "enabled": primary["enabled"] if len(enabled_values) == 1 else "mixed",
-        "id": primary["id"]
-        if len(resources) == 1
-        else f"{primary['kind']}:{primary['name']}:"
-        + ",".join(r["id"] for r in resources),
-        "kind": primary["kind"],
-        "locations": sorted({compact_resource_location(r) for r in resources}),
-        "name": primary["name"],
+        "key": f"{first['kind']}:{first['name']}",
+        "kind": first["kind"],
+        "name": first["name"],
+        "enabled": first["enabled"] if len(states) == 1 else "mixed",
+        "broken": any(r.get("broken") for r in resources),
         "resources": resources,
-        "tools": sorted({tool_display_name(r["cliLabel"]) for r in resources}),
+        "locations": sorted({compact_resource_location(r, home) for r in resources}),
     }
 
 
-def resource_sort_key(resource: dict, sort_by: str):
-    keys = {
-        "state": lambda r: (-int(r["enabled"]), r["name"]),
-        "name": lambda r: r["name"],
-        "kind": lambda r: f"{r['kind']}:{r['name']}",
-        "cli": lambda r: f"{r['cliLabel']}:{r['kind']}:{r['name']}",
+def build_rows(inv: dict, state: dict) -> List[dict]:
+    groups: Dict[Tuple[str, str], List[dict]] = {}
+    for res in inv["resources"]:
+        if resource_matches(res, state):
+            groups.setdefault((res["kind"], res["name"]), []).append(res)
+    rows = [make_row(items) for items in groups.values()]
+    sorters = {
+        "name": lambda r: (r["name"].lower(), r["kind"]),
+        "kind": lambda r: (KINDS.index(r["kind"]), r["name"].lower()),
+        "cli": lambda r: (r["resources"][0]["cliLabel"], r["kind"], r["name"].lower()),
+        "state": lambda r: ({True: 0, "mixed": 1, False: 2}[r["enabled"]], r["name"].lower()),
     }
-    return keys.get(sort_by, keys["cli"])(resource)
+    return sorted(rows, key=sorters.get(state["sortBy"], sorters["name"]))
 
 
-def filtered_resources(inventory_data: dict, state: dict) -> List[dict]:
-    return sorted(
-        [r for r in inventory_data["resources"] if resource_matches(r, state)],
-        key=lambda r: resource_sort_key(r, state["sortBy"]),
-    )
+def clamp_cursor(state: dict, rows: List[dict]):
+    state["cursor"] = max(0, min(state["cursor"], len(rows) - 1)) if rows else 0
 
 
-def resource_rows(resources: List[dict]) -> List[dict]:
-    groups = {}
-    for r in resources:
-        groups.setdefault(f"{r['kind']}:{r['name']}", []).append(r)
-    return [
-        make_resource_row(sorted(items, key=lambda x: x["cliLabel"]))
-        for items in groups.values()
-    ]
+def current_row(rows: List[dict], state: dict) -> Optional[dict]:
+    return rows[state["cursor"]] if 0 <= state["cursor"] < len(rows) else None
 
 
-def build_transfer_menu(
-    inventory_data: dict, marked: set, fallback: Any = None
-) -> List[dict]:
-    selected = selected_resources(
-        inventory_data,
-        marked,
-        fallback
-        or (inventory_data["resources"][0] if inventory_data["resources"] else None),
-    )
-    selected_kinds, menu = {r["kind"] for r in selected}, []
-
-    for cli in inventory_data["clis"]:
-        if cli["status"] == "configured" and all(
-            k in cli["accepts"] for k in selected_kinds
-        ):
-            exist_ids = [
-                r["id"] for r in matching_resources(inventory_data, cli["id"], selected)
-            ]
-            menu.append(
-                {
-                    "existingResourceIds": exist_ids,
-                    "id": cli["id"],
-                    "label": cli["label"],
-                }
-            )
-    return sorted(menu, key=lambda x: x["label"])
+def selection(inv: dict, rows: List[dict], state: dict) -> List[dict]:
+    """Marked resources, or the resources of the row under the cursor."""
+    if state["marked"]:
+        return [r for r in inv["resources"] if r["id"] in state["marked"]]
+    row = current_row(rows, state)
+    return list(row["resources"]) if row else []
 
 
-def refresh_transfer_paths(inventory_data: dict, state: dict, options: dict):
-    fallback = current_resources(inventory_data, state)
-    selected = selected_resources(inventory_data, state["marked"], fallback)
-    menu = build_transfer_menu(
-        inventory_data, state["marked"] or {r["id"] for r in (fallback or [])}, fallback
-    )
-
-    paths_dict = {}
-    for target in menu:
-        if target["existingResourceIds"]:
-            paths_dict[target["id"]] = ", ".join(
-                compact_path(
-                    next(
-                        (
-                            x["sourcePath"]
-                            for x in inventory_data["resources"]
-                            if x["id"] == target_id
-                        ),
-                        target_id,
-                    )
-                )
-                for target_id in target["existingResourceIds"]
-            )
-        else:
-            paths = [transfer_preview_path(r, target["id"], options) for r in selected]
-            paths_dict[target["id"]] = ", ".join(filter(None, paths))
-    state["transferPaths"] = paths_dict
+def run_each(items: List[dict], action: Callable[[dict], str]) -> Tuple[int, List[str]]:
+    done, failures = 0, []
+    for item in items:
+        try:
+            action(item)
+            done += 1
+        except (ActionError, ConfigError, OSError, ValueError) as err:
+            failures.append(f"{item['name']} ({tool_display_name(item['cliLabel'])}): {err}")
+    return done, failures
 
 
-def toggle_selected_enabled(inventory_data: dict, state: dict, options: dict):
-    selected = _get_selected_from_state(inventory_data, state)
-    for r in selected:
-        apply_action(
-            {"enabled": not r["enabled"], "resourceId": r["id"], "type": "set-enabled"},
-            options,
-        )
-    state["message"] = (
-        f"Toggled {len(selected)} item(s)." if selected else "Nothing selected."
-    )
+def summarize(verb: str, done: int, failures: List[str]) -> str:
+    text = f"{verb} {done} item(s)." if done else ""
+    if failures:
+        text += (" " if text else "") + f"{len(failures)} failed: " + "; ".join(failures[:3])
+        if len(failures) > 3:
+            text += f"; +{len(failures) - 3} more"
+    return text or "Nothing to do."
 
 
-def delete_selected(inventory_data: dict, state: dict, options: dict) -> bool:
-    selected = _get_selected_from_state(inventory_data, state)
+def toggle_selected(inv: dict, rows: List[dict], state: dict, options: dict) -> bool:
+    selected = selection(inv, rows, state)
     if not selected:
-        state.update({"message": "Nothing selected to delete."})
+        state["message"] = "Nothing selected."
         return False
-    selected_ids = {r["id"] for r in selected}
-    if state.get("deleteConfirmIds") != selected_ids:
-        state["deleteConfirmIds"] = selected_ids
-        state["message"] = f"Press d again to delete {len(selected)} item(s)."
+    selected = [r for r in selected if not r.get("broken")]
+    if not selected:
+        state["message"] = BROKEN_HINT.format(action="toggled")
         return False
+    target = not all(r["enabled"] for r in selected)
+    pending = [r for r in selected if r["enabled"] != target]
+    done, failures = run_each(pending, lambda r: set_enabled(r, target, inv, options))
+    state["message"] = summarize("Enabled" if target else "Disabled", done, failures)
+    return done > 0
 
-    remove_resources([r["id"] for r in selected], options)
-    state.update(
-        {"deleteConfirmIds": set(), "message": f"Deleted {len(selected)} item(s)."}
-    )
+
+def delete_selected(inv: dict, rows: List[dict], state: dict, options: dict) -> bool:
+    selected = selection(inv, rows, state)
+    if not selected:
+        state["message"] = "Nothing selected to delete."
+        return False
+    ids = frozenset(r["id"] for r in selected)
+    if state["deleteConfirm"] != ids:
+        state["deleteConfirm"] = ids
+        tools = sorted({tool_display_name(r["cliLabel"]) for r in selected})
+        state["message"] = f"Delete {len(selected)} item(s) from {', '.join(tools)}? Press d again to confirm, esc to cancel."
+        return False
+    state["deleteConfirm"] = None
+    try:
+        messages = remove_resources(selected, inv, options)
+        state["message"] = summarize("Deleted", len(messages), [])
+        if any(m.startswith("Hid") for m in messages):
+            state["message"] += " Shared skills were hidden instead of deleted."
+    except (ActionError, ConfigError, OSError) as err:
+        state["message"] = f"Delete stopped: {err}"
     state["marked"].clear()
     return True
 
 
-def handle_search_key(char: Optional[str], key_name: str, state: dict):
-    if key_name == "escape" or char == "\x1b":
-        state.update(
-            {
-                "searchMode": False,
-                "searchQuery": "",
-                "cursor": 0,
-                "message": "Search cleared.",
-            }
-        )
-    elif key_name == "return":
-        state.update(
-            {
-                "searchMode": False,
-                "message": f"Search: {state.get('searchQuery', '')}"
-                if state.get("searchQuery")
-                else "Search cleared.",
-            }
-        )
-    elif key_name in ["backspace", "delete"]:
-        state.update({"searchQuery": state.get("searchQuery", "")[:-1], "cursor": 0})
-    elif char and len(char) == 1 and char >= " ":
-        state.update({"searchQuery": state.get("searchQuery", "") + char, "cursor": 0})
+def repair_selected(inv: dict, rows: List[dict], state: dict, options: dict) -> bool:
+    broken = [r for r in selection(inv, rows, state) if r.get("broken")]
+    if not broken:
+        state["message"] = "No broken links in the selection."
+        return False
+    done, failures = run_each(broken, lambda r: repair_link(r, inv, options))
+    state["message"] = summarize("Repaired", done, failures)
+    return done > 0
 
 
-def handle_main_key(
-    key_name: str, state: dict, inventory_data: dict, options: dict
-) -> bool:
-    rows = rows_for_state(inventory_data, state)
-    if key_name not in ["d", "delete"]:
-        state["deleteConfirmIds"] = set()
-
-    if key_name in ["up", "down"]:
-        state["cursor"] = move_selection(
-            state["cursor"], -1 if key_name == "up" else 1, len(rows)
-        )
-    elif key_name == "space" and state["cursor"] < len(rows):
-        resource_ids = {r["id"] for r in rows[state["cursor"]]["resources"]}
-        if resource_ids.issubset(state["marked"]):
-            state["marked"] -= resource_ids
-        else:
-            state["marked"] |= resource_ids
-    elif key_name in ["left", "right"]:
-        state.update(
-            {
-                "cliFilter": cycle_cli_filter(
-                    inventory_data, state["cliFilter"], -1 if key_name == "left" else 1
-                ),
-                "cursor": 0,
-            }
-        )
-    elif key_name == "k":
-        state.update(
-            {"kindFilter": cycle_kind_filter(state["kindFilter"]), "cursor": 0}
-        )
-    elif key_name == "s":
-        state.update({"sortBy": cycle_sort(state["sortBy"]), "cursor": 0})
-    elif key_name == "escape":
-        state.update({"deleteConfirmIds": set(), "message": "Delete cancelled."})
-    elif key_name == "r":
-        state["message"] = "Refreshed."
-    elif key_name == "o":
-        open_resource_location(inventory_data, state)
-    elif key_name == "z":
-        open_resource_in_editor(inventory_data, state)
-    elif key_name == "e":
-        toggle_selected_enabled(inventory_data, state, options)
-        return True
-    elif key_name in ["d", "delete"]:
-        return delete_selected(inventory_data, state, options)
-    elif key_name == "return":
-        selected = _get_selected_from_state(inventory_data, state)
-        checked = set()
-        for cli in inventory_data["clis"]:
-            if matching_resources(inventory_data, cli["id"], selected):
-                checked.add(cli["id"])
-        state.update(
-            {
-                "transferCheckedTargets": checked,
-                "transferCursor": 0,
-                "transferMode": True,
-                "message": "Use space/number keys to check targets. Enter to confirm, Escape to cancel.",
-            }
-        )
-        refresh_transfer_paths(inventory_data, state, options)
-    return False
+def transfer_targets(inv: dict, selected: List[dict]) -> List[dict]:
+    kinds = {r["kind"] for r in selected}
+    return [
+        cli
+        for cli in inv["clis"]
+        if cli["status"] == "configured" and (kinds <= set(cli["accepts"]) or matching_resources(inv, cli["id"], selected))
+    ]
 
 
-def apply_transfer_targets(
-    menu: List[dict], state: dict, selected: List[dict], options: dict
-) -> Tuple[int, int]:
-    removed, transferred = 0, 0
-    for target in menu:
-        target_id = target["id"]
-        wants_checked = target_id in state["transferCheckedTargets"]
-
-        current_inv = inventory(options)
-        existing_cands = matching_resources(current_inv, target_id, selected)
-
-        if wants_checked:
-            existing_keys = logical_resource_keys(existing_cands)
-            for r in selected:
-                if (r["kind"], normalized_name(r["name"])) not in existing_keys:
-                    apply_action(
-                        {
-                            "resourceId": r["id"],
-                            "targetCliId": target_id,
-                            "type": "transfer",
-                        },
-                        options,
-                    )
-                    transferred += 1
-        else:
-            if existing_cands:
-                removed += remove_resources([c["id"] for c in existing_cands], options)
-    return removed, transferred
+def open_transfer(inv: dict, rows: List[dict], state: dict):
+    selected = selection(inv, rows, state)
+    if not selected:
+        state["message"] = "Nothing selected."
+        return
+    if all(r.get("broken") for r in selected):
+        state["message"] = BROKEN_HINT.format(action="shared")
+        return
+    targets = transfer_targets(inv, selected)
+    checked = {cli["id"] for cli in targets if matching_resources(inv, cli["id"], selected)}
+    state["transfer"] = {"checked": checked, "initial": set(checked), "cursor": 0, "confirm": False}
+    state["message"] = "space/1-9 toggle a CLI, enter apply, esc cancel."
 
 
-def handle_transfer_key(
-    key_name: str, state: dict, inventory_data: dict, options: dict
-) -> bool:
-    fallback = current_resources(inventory_data, state)
-    selected = _get_selected_from_state(inventory_data, state)
-    menu = build_transfer_menu(
-        inventory_data, state["marked"] or {r["id"] for r in (fallback or [])}, fallback
+def transfer_plan(inv: dict, state: dict, selected: List[dict]) -> Tuple[List[Tuple[dict, str]], List[dict]]:
+    """(resources to add as (resource, cli id), resources to remove)."""
+    checked = state["transfer"]["checked"]
+    adds, removes = [], []
+    unique: Dict[Tuple[str, str], dict] = {}
+    for res in sorted(selected, key=lambda r: (not r["enabled"], r["control"]["type"] == "stashed")):
+        if not res.get("broken"):
+            unique.setdefault((res["kind"], res["name"]), res)
+    for cli in transfer_targets(inv, selected):
+        existing = matching_resources(inv, cli["id"], selected)
+        if cli["id"] in checked:
+            have = {(r["kind"], r["name"]) for r in existing if r["enabled"]}
+            adds += [(res, cli["id"]) for key, res in unique.items() if key not in have and res["kind"] in cli["accepts"]]
+        elif cli["id"] in state["transfer"]["initial"]:
+            removes += existing
+    return adds, removes
+
+
+def apply_transfer(inv: dict, rows: List[dict], state: dict, options: dict) -> bool:
+    selected = selection(inv, rows, state)
+    adds, removes = transfer_plan(inv, state, selected)
+    if removes and not state["transfer"]["confirm"]:
+        tools = sorted({tool_display_name(r["cliLabel"]) for r in removes})
+        state["transfer"]["confirm"] = True
+        state["message"] = f"This removes {len(removes)} item(s) from {', '.join(tools)}. Press enter again to confirm."
+        return False
+    done, failures = run_each(
+        [dict(res, _target=cli_id) for res, cli_id in adds],
+        lambda r: transfer(r, r["_target"], inv, options),
     )
-
-    if key_name == "escape":
-        close_transfer(state)
-        state["message"] = "Transfer cancelled."
-    elif key_name in ["up", "down"]:
-        state["transferCursor"] = move_selection(
-            state.get("transferCursor", 0), -1 if key_name == "up" else 1, len(menu)
-        )
-    elif numbered_key(key_name) or key_name == "space":
-        idx = (
-            state.get("transferCursor", 0) if key_name == "space" else int(key_name) - 1
-        )
-        if idx < len(menu):
-            state["transferCursor"] = idx
-            target_id = menu[idx]["id"]
-            if target_id in state["transferCheckedTargets"]:
-                state["transferCheckedTargets"].remove(target_id)
-            else:
-                state["transferCheckedTargets"].add(target_id)
-    elif key_name == "e":
-        idx = state.get("transferCursor", 0)
-        if idx < len(menu) and (
-            existing := [
-                r
-                for r in inventory_data["resources"]
-                if r["id"] in menu[idx]["existingResourceIds"]
-            ]
-        ):
-            new_state = not all(r["enabled"] for r in existing)
-            for r in existing:
-                apply_action(
-                    {
-                        "resourceId": r["id"],
-                        "type": "set-enabled",
-                        "enabled": new_state,
-                    },
-                    options,
-                )
-            state["message"] = f"Toggled state in {menu[idx]['label']}."
-            return True
-        state["message"] = "Asset not present in target to toggle."
-    elif key_name == "return":
-        if not menu:
-            state["message"] = "No available target CLI."
-            return False
-        removed, transferred = apply_transfer_targets(menu, state, selected, options)
-        state["marked"].clear()
-        close_transfer(state)
-        state["message"] = transfer_result_message(transferred, removed, len(menu))
-        return True
-    return False
+    removed = 0
+    if removes:
+        try:
+            if done:
+                inv = inventory(options)
+                removes = transfer_plan(inv, state, selected)[1]
+            removed = len(remove_resources(removes, inv, options))
+        except (ActionError, ConfigError, OSError) as err:
+            failures.append(str(err))
+    state["transfer"] = None
+    state["marked"].clear()
+    parts = ([f"Shared {done} item(s)"] if done else []) + ([f"removed {removed}"] if removed else [])
+    message = ", ".join(parts) + "." if parts else "Nothing changed."
+    if failures:
+        message += f" {len(failures)} failed: " + "; ".join(failures[:3])
+    state["message"] = message
+    return bool(done or removed)
 
 
-def get_palette(color_enabled: bool) -> dict:
-    def wrap(code, val):
-        return f"\x1b[{code}m{val}\x1b[0m" if color_enabled else val
+def open_location(row: Optional[dict], state: dict):
+    if not row:
+        state["message"] = "No resource selected."
+        return
+    res = preferred_resource(row, state)
+    path = res["openPath"]
+    target = path if os.path.isdir(path) else os.path.dirname(path)
+    if sys.platform == "darwin":
+        cmd = ["open", "-R", path] if os.path.isfile(path) else ["open", target]
+    elif shutil.which("xdg-open"):
+        cmd = ["xdg-open", target]
+    else:
+        state["message"] = f"No file opener found. Path: {compact_path(path)}"
+        return
+    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    state["message"] = f"Opened {compact_path(target)}"
 
-    tool_codes = {"Agy": "33", "Claude": "1;38;5;214", "Codex": "32", "Pi": "36"}
+
+def editor_command(path: str) -> List[str]:
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR")
+    if editor:
+        return [*shlex.split(editor), path]
+    if sys.platform == "darwin":
+        return ["open", "-t", path]
+    return ["vi", path]
+
+
+def preferred_resource(row: dict, state: dict) -> dict:
+    if state["cliFilter"] != "all":
+        for res in row["resources"]:
+            if res["cliId"] == state["cliFilter"]:
+                return res
+    return next((r for r in row["resources"] if not r["linked"]), row["resources"][0])
+
+
+def palette(enabled: bool) -> Dict[str, Callable[[str], str]]:
+    def wrap(code: str) -> Callable[[str], str]:
+        return (lambda v: f"\x1b[{code}m{v}\x1b[0m") if enabled else (lambda v: v)
+
     return {
-        "accent": lambda v: wrap("36", v),
-        "heading": lambda v: wrap("1;37", v),
-        "kind": lambda v: wrap("35", v),
-        "muted": lambda v: wrap("2", v),
-        "ok": lambda v: wrap("32", v),
-        "selected": lambda v: wrap("7", v),
-        "title": lambda v: wrap("1;36", v),
-        "warn": lambda v: wrap("33", v),
-        "tool": lambda t, v: wrap(tool_codes.get(t, "37"), v),
+        "accent": wrap("36"), "heading": wrap("1"), "kind": wrap("35"), "muted": wrap("2"),
+        "ok": wrap("32"), "warn": wrap("33"), "err": wrap("31"), "selected": wrap("7"), "title": wrap("1;36"),
+        "claude": wrap("38;5;209"), "codex": wrap("32"), "agy": wrap("34"), "pi": wrap("36"),
     }
 
 
-def render_cli_nav(inventory_data: dict, state: dict, color: dict) -> str:
-    def count(cli_filter):
-        return len(
-            resource_rows(filtered_resources(inventory_data, {**state, "cliFilter": cli_filter}))
-        )
-
-    first = (
-        color["selected"](f"All:{count('all')}")
-        if state["cliFilter"] == "all"
-        else f"All:{count('all')}"
-    )
-
-    def cli_display(cli):
-        return cli["id"]
-
-    labels = [
-        f"{cli_display(cli)}:{count(cli['id'])}" for cli in inventory_data["clis"]
-    ]
-    return "  ".join(
-        [first]
-        + [
-            color["selected"](label)
-            if state["cliFilter"] == cli["id"]
-            else color["muted"](label)
-            for label, cli in zip(labels, inventory_data["clis"])
-        ]
-    )
+def visible_len(text: str) -> int:
+    return len(ANSI_RE.sub("", text))
 
 
-def render_top_bar(state: dict, color: dict) -> List[str]:
-    def key(value):
-        return color["accent"](f"[{value}]")
-
-    return [
-        f"{color['title']('agent-share')}  {color['muted']('interactive asset manager')}",
-        color["muted"](
-            f"Actions {key('space')} mark {key('enter')} transfer {key('e')} toggle {key('dd')} delete {key('o')} open {key('z')} edit {key('k')} kind {key('s')} sort"
-        ),
-        "",
-        f"{color['heading']('Filters')}  {color['accent']('Kind: ' + state['kindFilter'])}  {color['accent']('Sort: ' + state['sortBy'])}  Marked: {len(state['marked'])}",
-    ]
-
-
-def render_resource_row(
-    row: dict, index: int, selected: bool, state: dict, layout: dict, color: dict
-) -> str:
-    marked_count = sum(1 for r in row["resources"] if r["id"] in state["marked"])
-    checkbox = (
-        color["accent"]("[x]")
-        if marked_count == len(row["resources"])
-        else (color["warn"]("[~]") if marked_count > 0 else "[ ]")
-    )
-    status = (
-        color["warn"]("mixed")
-        if row["enabled"] == "mixed"
-        else (color["ok"]("on   ") if row["enabled"] else color["warn"]("off  "))
-    )
-    return " ".join(
-        [
-            f"{color['selected']('>') if selected else ' '} {str(index + 1).rjust(4)}.",
-            checkbox,
-            trim_cell(row["name"], layout["name"]),
-            color["kind"](row["kind"].ljust(layout["kind"])),
-            status,
-            color_tool_text(
-                trim_cell(", ".join(row["tools"]), layout["tools"]), row["tools"], color
-            ),
-            trim_cell(", ".join(row["locations"]), layout["folder"]),
-        ]
-    )
+def fit(text: str, width: int) -> str:
+    """Truncate to `width` visible characters, keeping ANSI codes intact."""
+    if visible_len(text) <= width:
+        return text
+    out, count, i = [], 0, 0
+    while i < len(text) and count < max(0, width - 1):
+        m = ANSI_RE.match(text, i)
+        if m:
+            out.append(m.group(0))
+            i = m.end()
+            continue
+        out.append(text[i])
+        count += 1
+        i += 1
+    return "".join(out) + "…" + ("\x1b[0m" if "\x1b[" in text else "")
 
 
-def render_details(row: Optional[dict], color: dict) -> str:
-    if not row:
-        return f"{color['heading']('Details')}\n  No selected resource."
-    status = (
-        color["warn"]("mixed")
-        if row["enabled"] == "mixed"
-        else (color["ok"]("enabled") if row["enabled"] else color["warn"]("disabled"))
-    )
-    return f"{color['heading']('Details')}  {row['kind']} / {row['name']}  Tools: {color_tool_text(', '.join(row['tools']), row['tools'], color)}  State: {status}\n  Location: {', '.join(row['locations'])}"
+def cell(text: str, width: int) -> str:
+    text = fit(text, width)
+    return text + " " * max(0, width - visible_len(text))
 
 
-def render_selected_summary(resources: List[dict], color: dict) -> List[str]:
-    if not resources:
-        return ["  No selected resource."]
-    rows = resource_rows(resources)
-    lines = [
-        f"  {color['accent'](str(len(rows)))} row(s), {color['accent'](str(len(resources)))} resource(s) selected"
-    ]
-    for row in rows[:8]:
-        state = (
-            color["warn"]("mixed")
-            if row["enabled"] == "mixed"
-            else (color["ok"]("on") if row["enabled"] else color["warn"]("off"))
-        )
-        tools = color_tool_text(", ".join(row["tools"]), row["tools"], color)
-        lines.append(f"  - {row['kind']} {row['name']}  State: {state}  Tools: {tools}")
-        lines.append(f"    {color['muted'](', '.join(row['locations']))}")
-    if len(rows) > 8:
-        lines.append(color["muted"](f"  ...and {len(rows) - 8} more"))
+def state_label(value, color, broken: bool = False) -> str:
+    if broken:
+        return color["err"]("broken")
+    return color["warn"]("mixed") if value == "mixed" else color["ok"]("on") if value else color["muted"]("off")
+
+
+def tools_label(row: dict, color) -> str:
+    by_cli: Dict[str, List[dict]] = {}
+    for res in row["resources"]:
+        by_cli.setdefault(res["cliId"], []).append(res)
+    parts = []
+    for cli_id, items in by_cli.items():
+        name = tool_display_name(items[0]["cliLabel"])
+        if all(r.get("broken") for r in items):
+            parts.append(color["err"](name + "!"))
+        else:
+            parts.append(color[cli_id](name) if any(r["enabled"] for r in items) else color["muted"](name + "×"))
+    return " ".join(parts)
+
+
+def column_widths(width: int) -> Dict[str, int]:
+    name = max(14, min(36, width // 4))
+    tools = 22
+    location = max(10, width - (2 + 5 + 4 + name + 1 + 7 + 7 + tools + 1))
+    return {"name": name, "tools": tools, "location": location}
+
+
+def render_header(inv: dict, state: dict, color) -> List[str]:
+    tabs = []
+    for cli_id, label in [("all", "All")] + [(c["id"], tool_display_name(c["label"])) for c in inv["clis"]]:
+        count = len(build_rows(inv, {**state, "cliFilter": cli_id}))
+        missing = cli_id != "all" and next(c for c in inv["clis"] if c["id"] == cli_id)["status"] == "missing"
+        text = f" {label} {count} "
+        tabs.append(color["selected"](text) if state["cliFilter"] == cli_id else color["muted"](text) if missing else text)
+    filters = f"kind {color['accent'](state['kindFilter'])}  sort {color['accent'](state['sortBy'])}"
+    if state["marked"]:
+        filters += f"  marked {color['accent'](str(len(state['marked'])))}"
+    lines = [f"{color['title']('agent-share')}  {color['muted']('? help  q quit')}", " ".join(tabs) + "   " + filters]
+    if state["searchMode"] or state["searchQuery"]:
+        cursor = color["selected"](" ") if state["searchMode"] else ""
+        lines.append(f"search: {state['searchQuery']}{cursor}")
     return lines
 
 
-def render_transfer_box(
-    inventory_data: dict, state: dict, fallback: Optional[List[dict]], color: dict
-) -> str:
-    menu = build_transfer_menu(inventory_data, state["marked"], fallback)
-    selected = selected_resources(inventory_data, state["marked"], fallback)
-    lines = [
-        color["heading"]("Transfer Assets"),
-        color["muted"](
-            "  space/number mark target, 'e' toggle status, enter confirm, escape cancel"
-        ),
-        "",
-        color["heading"]("Selected Assets"),
-        *render_selected_summary(selected, color),
-        "",
-        color["heading"]("Targets"),
-    ]
-    if not menu:
-        return f"{lines[0]}\n  No available targets."
-    for i, target in enumerate(menu):
-        is_checked = target["id"] in state["transferCheckedTargets"]
-        checkbox = color["accent"]("[x]") if is_checked else "[ ]"
-
-        existing = [
-            r
-            for r in inventory_data["resources"]
-            if r["id"] in target["existingResourceIds"]
-        ]
-        status_note = (
-            f" [{color['ok']('on') if all(r['enabled'] for r in existing) else color['warn']('off')}]"
-            if existing
-            else ""
-        )
-
-        path_preview = state.get("transferPaths", {}).get(target["id"], "")
-        path_display = f"  -> {path_preview}" if path_preview else ""
-
-        cursor = color["selected"](">") if i == state.get("transferCursor", 0) else " "
-        lines.append(
-            f"{cursor} {color['muted'](str(i + 1) + '.').rjust(3)} {checkbox} {target['label']}{status_note}{color['muted'](path_display)}"
-        )
-    return "\n".join(lines)
-
-
-def render_main_screen(
-    inventory_data: dict, state: dict, options: Optional[dict] = None
-) -> str:
-    options = options or {}
-    color = get_palette(options.get("color", False))
-    rows = resource_rows(filtered_resources(inventory_data, state))
-    selected = rows[state["cursor"]] if state["cursor"] < len(rows) else None
-    search_visible = bool(state["searchMode"] or state.get("searchQuery"))
-    start, page = visible_page(
-        rows,
-        state,
-        options.get("height", shutil.get_terminal_size((110, 32)).lines),
-        search_visible,
+def render_rows(rows: List[dict], state: dict, height: int, width: int, color) -> List[str]:
+    cols = column_widths(width)
+    header = color["muted"](
+        "  " + "#".rjust(4) + "     " + cell("name", cols["name"]) + " " + cell("kind", 7) + cell("state", 7) + cell("tools", cols["tools"]) + " location"
     )
-    layout = {"name": 28, "kind": 8, "folder": 34, "tools": 18}
-
-    lines = render_top_bar(state, color)
-    if search_visible:
-        query = state.get("searchQuery", "")
-        lines.append(
-            f"{color['heading']('Search')}  {color['selected'](query if query else ' ') if state['searchMode'] else color['accent'](query)}"
+    if not rows:
+        return [header, "  No resources match the current filters."]
+    body = max(3, height)
+    start = max(0, min(state["cursor"] - body // 2, len(rows) - body))
+    lines = [header]
+    for idx in range(start, min(len(rows), start + body)):
+        row = rows[idx]
+        marked = sum(1 for r in row["resources"] if r["id"] in state["marked"])
+        box = color["accent"]("[x]") if marked == len(row["resources"]) else color["warn"]("[~]") if marked else "[ ]"
+        pointer = color["accent"]("›") if idx == state["cursor"] else " "
+        line = (
+            f"{pointer} {str(idx + 1).rjust(4)} {box} {cell(row['name'], cols['name'])} {cell(color['kind'](row['kind']), 7)}"
+            f"{cell(state_label(row['enabled'], color, row['broken']), 7)}{cell(tools_label(row, color), cols['tools'])} "
+            f"{color['muted'](', '.join(row['locations']))}"
         )
+        if idx == state["cursor"] and color["selected"]("") != "":
+            plain = ANSI_RE.sub("", fit(line, width))
+            line = color["selected"](plain + " " * max(0, width - len(plain)))
+        lines.append(line)
+    if len(rows) > body:
+        lines.append(color["muted"](f"  {start + 1}-{min(len(rows), start + body)} of {len(rows)}"))
+    return lines
 
-    lines.extend([render_cli_nav(inventory_data, state, color), ""])
-    if state["transferMode"]:
-        lines.append(
-            render_transfer_box(
-                inventory_data,
-                state,
-                selected["resources"] if selected else None,
-                color,
-            )
-        )
-    else:
-        lines.append(color["heading"]("Resources"))
-        if not page:
-            lines.append("  No resources match current filters.")
+
+def render_details(row: Optional[dict], color, home: Optional[str] = None) -> List[str]:
+    if not row:
+        return []
+    lines = [color["heading"](f"{row['kind']} · {row['name']}")]
+    for res in row["resources"]:
+        where = compact_path(res["path"], home)
+        if res["linked"]:
+            where += " → " + compact_path(res["realPath"], home)
+            if res.get("broken"):
+                where += color["err"]("  (missing: f repairs, d deletes the link)")
+        if res["control"]["type"] == "stashed":
+            where += color["muted"]("  (parked in agent-share stash)")
+        extra = ""
+        if res.get("sharedWith"):
+            extra = color["muted"](f"  shared with {', '.join(SHORT_NAMES.get(c, c) for c in res['sharedWith'])}")
+        cli = color[res["cliId"]](tool_display_name(res["cliLabel"]).ljust(7))
+        status = state_label(res["enabled"], color, res.get("broken", False))
+        lines.append(f"  {cli} {status}  {color['muted'](res['scope'].ljust(8))} {where}{extra}")
+    if row["kind"] == "mcp":
+        res = row["resources"][0]
+        details = res["details"] if isinstance(res["details"], dict) else {}
+        target = details.get("command") or details.get("url") or details.get("serverUrl") or ""
+        args = " ".join(str(a) for a in details.get("args", []) or [])
+        if target:
+            lines.append(color["muted"](f"  runs: {target} {args}".rstrip()))
+    return lines
+
+
+def render_transfer(inv: dict, rows: List[dict], state: dict, color, options: dict) -> List[str]:
+    selected = selection(inv, rows, state)
+    targets = transfer_targets(inv, selected)
+    names = sorted({r["name"] for r in selected})
+    lines = [
+        color["heading"](f"Share {len(names)} item(s): ") + ", ".join(names[:6]) + (f" +{len(names) - 6}" if len(names) > 6 else ""),
+        color["muted"]("  checked = the CLI should have it; unchecking a CLI that has it removes it there"),
+        "",
+    ]
+    if not targets:
+        return lines + ["  No CLI accepts this selection."]
+    t = state["transfer"]
+    for i, cli in enumerate(targets):
+        existing = matching_resources(inv, cli["id"], selected)
+        checked = cli["id"] in t["checked"]
+        box = color["accent"]("[x]") if checked else "[ ]"
+        pointer = color["accent"]("›") if i == t["cursor"] else " "
+        if existing:
+            note = color["muted"](" has it" + ("" if all(r["enabled"] for r in existing) else " (disabled)"))
+            if not checked:
+                note = color["err"](" will be removed")
+        elif checked:
+            unsupported = [r for r in selected if r["kind"] not in cli["accepts"]]
+            preview = transfer_preview(selected[0], cli["id"], options)
+            note = color["warn"](f" can't take {unsupported[0]['kind']}s") if unsupported else color["ok"](" add") + color["muted"](f" → {compact_path(preview)}" if preview else "")
         else:
-            lines.append(
-                f"  {'#'.rjust(4)} {''.ljust(3)} {'Name'.ljust(layout['name'])} {'Kind'.ljust(layout['kind'])} State {'Tools'.ljust(layout['tools'])} {'Folder'.ljust(layout['folder'])}"
-            )
-            lines.extend(
-                render_resource_row(
-                    row, start + i, start + i == state["cursor"], state, layout, color
-                )
-                for i, row in enumerate(page)
-            )
-        lines.extend(["", render_details(selected, color)])
-
-    if inventory_data["errors"]:
-        lines.extend(["", color["warn"]("Warnings")])
-        lines.extend(f"  {warn}" for warn in inventory_data["errors"])
-
-    lines.extend(["", color["muted"](state["message"])])
-    return "\n".join(lines) + "\n"
+            note = ""
+        lines.append(f"{pointer} {i + 1}. {box} {color[cli['id']](cli['label'])}{note}")
+    return lines
 
 
-def run_tui(options: Optional[dict] = None):
-    opts = options or {}
-    if not sys.stdout.isatty() or not sys.stdin.isatty():
-        sys.stdout.write(
-            render_main_screen(
-                inventory(opts), default_state("Interactive mode needs a TTY.")
-            )
-        )
-        return
+def render_screen(inv: dict, state: dict, options: Optional[dict] = None) -> str:
+    options = options or {}
+    color = palette(options.get("color", False))
+    width = options.get("width", 120)
+    height = options.get("height", 40)
+    home = options.get("homeDir")
+    rows = build_rows(inv, state)
+    clamp_cursor(state, rows)
+    lines = render_header(inv, state, color) + [""]
+    if state["help"]:
+        lines += [color["heading"]("Keys")] + [f"  {color['accent'](k.ljust(26))} {v}" for k, v in HELP]
+        lines += ["", color["muted"]("  Disabling uses each CLI's own switch when it has one (Codex config.toml, Pi settings.json,"),
+                  color["muted"]("  Antigravity config.json); otherwise the item is parked in ~/.agent-share/stash."),
+                  color["muted"]("  Every config file is backed up to ~/.agent-share/backups before it is changed.")]
+    elif state["transfer"]:
+        lines += render_transfer(inv, rows, state, color, options)
+    else:
+        details = render_details(current_row(rows, state), color, home)
+        warnings = [color["warn"]("! " + e) for e in inv["errors"][:3]]
+        room = height - len(lines) - len(details) - len(warnings) - 4
+        lines += render_rows(rows, state, room, width, color) + [""] + details
+        if warnings:
+            lines += [""] + warnings
+    lines += ["", state["message"]]
+    return "\n".join(fit(line, width) for line in lines) + "\n"
 
-    sys.stdout.write(HIDE_CURSOR)
-    current_inventory, state = inventory(opts), default_state("Ready.")
 
-    def render():
-        sz = shutil.get_terminal_size()
-        sys.stdout.write(
-            CLEAR_SCREEN
-            + render_main_screen(
-                current_inventory,
-                state,
-                {"color": True, "height": sz.lines, "width": sz.columns},
-            )
-        )
+def handle_search_key(key: str, char: Optional[str], state: dict):
+    if key == "escape":
+        state.update(searchMode=False, searchQuery="", cursor=0, message="Search cleared.")
+    elif key == "return":
+        state.update(searchMode=False, message=f"Filtering by “{state['searchQuery']}”." if state["searchQuery"] else "")
+    elif key == "backspace":
+        state.update(searchQuery=state["searchQuery"][:-1], cursor=0)
+    elif key == "ctrl+u":
+        state.update(searchQuery="", cursor=0)
+    elif char and key not in ("tab",) and len(char) == 1 and char.isprintable():
+        state.update(searchQuery=state["searchQuery"] + char, cursor=0)
+
+
+def handle_transfer_key(key: str, inv: dict, rows: List[dict], state: dict, options: dict) -> bool:
+    t = state["transfer"]
+    targets = transfer_targets(inv, selection(inv, rows, state))
+    if key == "escape":
+        state["transfer"] = None
+        state["message"] = "Share cancelled."
+    elif key in ("up", "down"):
+        t["cursor"] = move(t["cursor"], -1 if key == "up" else 1, len(targets))
+    elif key == "space" or (len(key) == 1 and key.isdigit() and key != "0"):
+        idx = t["cursor"] if key == "space" else int(key) - 1
+        if idx < len(targets):
+            t["cursor"] = idx
+            t["checked"] ^= {targets[idx]["id"]}
+            t["confirm"] = False
+    elif key == "return":
+        return apply_transfer(inv, rows, state, options)
+    return False
+
+
+def handle_main_key(key: str, inv: dict, rows: List[dict], state: dict, options: dict, page: int) -> bool:
+    """Returns True when the inventory must be rescanned."""
+    if key not in ("d", "delete"):
+        state["deleteConfirm"] = None
+    row = current_row(rows, state)
+    if key in ("up", "down"):
+        state["cursor"] = move(state["cursor"], -1 if key == "up" else 1, len(rows))
+    elif key in ("pageup", "pagedown"):
+        state["cursor"] = move(state["cursor"], -page if key == "pageup" else page, len(rows), wrap=False)
+    elif key == "home":
+        state["cursor"] = 0
+    elif key == "end":
+        state["cursor"] = max(0, len(rows) - 1)
+    elif key in ("left", "right", "tab", "shift+tab"):
+        delta = -1 if key in ("left", "shift+tab") else 1
+        state.update(cliFilter=cycle(["all"] + [c["id"] for c in inv["clis"]], state["cliFilter"], delta), cursor=0)
+    elif key == "space" and row:
+        ids = {r["id"] for r in row["resources"]}
+        state["marked"] = state["marked"] - ids if ids <= state["marked"] else state["marked"] | ids
+    elif key == "ctrl+a":
+        ids = {r["id"] for row in rows for r in row["resources"]}
+        if ids and ids <= state["marked"]:
+            state["marked"] -= ids
+            state["message"] = "Cleared marks."
+        else:
+            state["marked"] |= ids
+            state["message"] = f"Marked {len(rows)} row(s)."
+    elif key == "k":
+        state.update(kindFilter=cycle(KIND_FILTERS, state["kindFilter"]), cursor=0)
+    elif key == "s":
+        state.update(sortBy=cycle(SORT_MODES, state["sortBy"]), cursor=0)
+    elif key in ("/", "ctrl+f"):
+        state.update(searchMode=True, message="Type to filter; enter keeps the filter, esc clears it.")
+    elif key == "escape":
+        if state["marked"]:
+            state["marked"].clear()
+            state["message"] = "Cleared marks."
+        else:
+            state["message"] = ""
+    elif key == "?":
+        state["help"] = not state["help"]
+    elif key == "r":
+        state["message"] = "Rescanned."
+        return True
+    elif key == "o":
+        open_location(row, state)
+    elif key == "e":
+        return toggle_selected(inv, rows, state, options)
+    elif key in ("d", "delete"):
+        return delete_selected(inv, rows, state, options)
+    elif key == "f":
+        return repair_selected(inv, rows, state, options)
+    elif key == "return":
+        open_transfer(inv, rows, state)
+    return False
+
+
+class Terminal:
+    def __init__(self):
+        import termios
+        import tty
+
+        self.termios, self.tty = termios, tty
+        self.fd = sys.stdin.fileno()
+        self.saved = termios.tcgetattr(self.fd)
+
+    def __enter__(self):
+        self.tty.setcbreak(self.fd)
+        sys.stdout.write(ALT_SCREEN_ON + HIDE_CURSOR)
+        sys.stdout.flush()
+        return self
+
+    def __exit__(self, *_):
+        self.termios.tcsetattr(self.fd, self.termios.TCSADRAIN, self.saved)
+        sys.stdout.write(SHOW_CURSOR + ALT_SCREEN_OFF)
         sys.stdout.flush()
 
-    def refresh():
-        clamp_cursor(state, current_inventory)
-        render()
+    def suspend(self, cmd: List[str]) -> int:
+        self.__exit__()
+        try:
+            return subprocess.call(cmd)
+        finally:
+            self.__enter__()
 
-    render()
-    try:
+
+def run_tui(options: dict):
+    state = default_state("Scanning…")
+    inv = inventory(options)
+    state["message"] = f"Found {len(inv['resources'])} items across {sum(c['status'] == 'configured' for c in inv['clis'])} CLIs."
+    with Terminal() as term:
+        last_size = None
+        dirty = True
         while True:
-            key_name, char = get_key()
-            try:
-                if key_name in ["ctrl+c", "q"]:
+            size = shutil.get_terminal_size((120, 40))
+            if dirty or size != last_size:
+                screen = render_screen(inv, state, {"color": True, "width": size.columns, "height": size.lines, **options})
+                sys.stdout.write("\x1b[H" + screen.replace("\n", "\x1b[K\n") + "\x1b[J")
+                sys.stdout.flush()
+                last_size, dirty = size, False
+            key, char = get_key(timeout=0.5)
+            if key is None:
+                continue
+            dirty = True
+            if state["searchMode"]:
+                if key == "ctrl+c":
                     break
-
-                if state["searchMode"]:
-                    handle_search_key(char, key_name, state)
-                elif key_name == "ctrl+f":
-                    state.update(
-                        {
-                            "searchMode": True,
-                            "message": "Search resources, enter keeps search, escape clears.",
-                        }
-                    )
-                    render()
-                    continue
-                elif key_name == "ctrl+a":
-                    rows = rows_for_state(current_inventory, state)
-                    state["marked"].update(
-                        x["id"] for row in rows for x in row["resources"]
-                    )
-                    state["message"] = f"Marked {len(rows)} visible row(s)."
-                elif state["transferMode"]:
-                    if handle_transfer_key(key_name, state, current_inventory, opts):
-                        current_inventory = inventory(opts)
+                handle_search_key(key, char, state)
+                continue
+            if key in ("q", "ctrl+c"):
+                break
+            rows = build_rows(inv, state)
+            rescan = False
+            try:
+                if state["help"]:
+                    state["help"] = False
+                elif state["transfer"]:
+                    rescan = handle_transfer_key(key, inv, rows, state, options)
+                elif key == "z":
+                    row = current_row(rows, state)
+                    if row:
+                        path = preferred_resource(row, state)["openPath"]
+                        code = term.suspend(editor_command(path))
+                        state["message"] = f"Edited {compact_path(path)}" + (f" (exit {code})" if code else "")
+                        rescan = True
                 else:
-                    if (
-                        handle_main_key(key_name, state, current_inventory, opts)
-                        or key_name == "r"
-                    ):
-                        current_inventory = inventory(opts)
-                refresh()
-            except Exception as e:
-                state["message"] = str(e)
-                render()
-    finally:
-        sys.stdout.write(SHOW_CURSOR + "\n")
-        sys.stdout.flush()
+                    rescan = handle_main_key(key, inv, rows, state, options, page=max(1, size.lines - 16))
+                if rescan:
+                    inv = inventory(options)
+                    state["marked"] &= {r["id"] for r in inv["resources"]}
+            except (ActionError, ConfigError, OSError, ValueError) as err:
+                state["message"] = f"Error: {err}"
+
+
+def print_list(inv: dict, args, out=sys.stdout):
+    state = {**default_state(), "cliFilter": args.cli or "all", "kindFilter": args.kind or "all", "searchQuery": args.search or ""}
+    rows = build_rows(inv, state)
+    if args.json:
+        items = [r for row in rows for r in row["resources"] if state["cliFilter"] in ("all", r["cliId"])]
+        public = [{k: v for k, v in r.items() if k not in ("control", "details")} | {"control": r["control"]["type"]} for r in items]
+        json.dump({"clis": inv["clis"], "errors": inv["errors"], "resources": public}, out, indent=2, default=str)
+        out.write("\n")
+        return
+    color = palette(out.isatty() and not args.no_color)
+    width = shutil.get_terminal_size((140, 40)).columns if out.isatty() else 200
+    for line in render_rows(rows, {**state, "cursor": -1}, len(rows) + 1, width, color):
+        out.write(line + "\n")
+    for err in inv["errors"]:
+        out.write(color["warn"]("! " + err) + "\n")
+
+
+def parse_args(argv: Optional[List[str]] = None):
+    parser = argparse.ArgumentParser(prog="agent-share", description=__doc__)
+    parser.add_argument("--list", action="store_true", help="print the inventory and exit")
+    parser.add_argument("--json", action="store_true", help="print the inventory as JSON and exit")
+    parser.add_argument("--cli", choices=["claude", "codex", "agy", "pi"], help="only show one CLI (with --list/--json)")
+    parser.add_argument("--kind", choices=KINDS, help="only show one kind (with --list/--json)")
+    parser.add_argument("--search", help="filter by text (with --list/--json)")
+    parser.add_argument("--cwd", help="project directory to scan for project-level assets (default: current directory)")
+    parser.add_argument("--no-cli", action="store_true", help="do not call claude/agy/pi CLIs (plugins become read-only)")
+    parser.add_argument("--no-color", action="store_true", help="disable colors in --list output")
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = parse_args(argv)
+    options = {"cwd": os.path.abspath(args.cwd) if args.cwd else os.getcwd(), "useCli": not args.no_cli}
+    if args.list or args.json or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print_list(inventory(options), args)
+        return 0
+    try:
+        run_tui(options)
+    except KeyboardInterrupt:
+        pass
+    return 0
 
 
 if __name__ == "__main__":
-    try:
-        run_tui({})
-    except Exception as error:
-        sys.stderr.write(f"{error}\n")
-        sys.exit(1)
+    sys.exit(main())
