@@ -729,6 +729,13 @@ class ClaudeCode(Harness):
         return self.ctx.h(".claude.json")
 
 
+CODEX_DEFAULT_MARKETS = {"openai-bundled", "openai-primary-runtime"}
+CODEX_DEFAULT_PLUGINS = {
+    f"{name}@openai-curated-remote"
+    for name in ("openai-templates", "pages", "plugin-management", "sites", "video-tool", "visualize", "work-pets")
+}
+
+
 class Codex(Harness):
     id, label, short = "codex", "Codex", "Codex"
     agent_ext = ".toml"
@@ -748,7 +755,10 @@ class Codex(Harness):
 
     def _toml_mcp(self, file: str, scope: str) -> List[dict]:
         servers = read_toml(file).get("mcp_servers")
-        return self.mcp_resources(servers, file, scope, lambda name: {"type": "toml-mcp", "file": file, "name": name})
+        out = self.mcp_resources(servers, file, scope, lambda name: {"type": "toml-mcp", "file": file, "name": name})
+        for res in out:
+            res["default"] = res["name"] == "node_repl" and "/cua_node/" in str(res["details"].get("command"))
+        return out
 
     def _skill_states(self) -> Dict[str, bool]:
         items = (read_toml(self.config_file).get("skills") or {}).get("config") or []
@@ -802,6 +812,7 @@ class Codex(Harness):
                 )
                 state = states.get(key)
                 res["enabled"] = not isinstance(state, dict) or state.get("enabled") is not False
+                res["default"] = market.name in CODEX_DEFAULT_MARKETS or key in CODEX_DEFAULT_PLUGINS
                 out.append(res)
         return out
 

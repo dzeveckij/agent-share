@@ -36,6 +36,7 @@ Project paths are read from `--cwd` (default: current directory); `.agents/` pat
 - **Share (`Enter`)**: Choose which CLIs should have the selected items; unchecking a CLI that already has an item removes it after confirmation. MCP entries convert between JSON and Codex TOML (stdio and HTTP/SSE, including bearer/env headers); agents convert between Markdown and Codex TOML (`developer_instructions`, mapping Claude tools to Antigravity). Skills in `~/.agents/skills` or already symlinked are symlinked; other skills are copied. Plugins can only be shared into Antigravity via `agy plugin install`.
 - **Delete (`d` / `Delete`)**: Press twice to confirm. Never follows symlinks—deleting a linked skill removes only the link. A skill folder shared by multiple CLIs (such as in `~/.agents/skills`) is deleted only when all of them are selected; otherwise Codex/Pi hide it natively.
 - **Broken links (`f`)**: Dangling skill symlinks show as red `broken` (search `broken` to filter them). Press `f` to relink to a unique existing skill folder with the same name, `d` to delete the link, or share a skill of that name to replace it.
+- **Defaults (`b`)**: Plugins and the `node_repl` MCP server that Codex installs itself are hidden in the TUI until you press `b`. `--list` and `--json` always include them; JSON marks them `"default": true`.
 - **Safety / backups**: Each modified config file is backed up once per session to `~/.agent-share/backups/<timestamp>/`. Writes are atomic, preserve file permissions, and edit Codex TOML in place to keep comments and formatting.
 
 ## Keyboard shortcuts
@@ -52,6 +53,8 @@ Project paths are read from `--cwd` (default: current directory); `.agents/` pat
 | `f` | Repair broken skill links |
 | `k` | Cycle kind filter |
 | `s` | Cycle sort (`name`, `kind`, `cli`, `state`) |
+| `b` | Show / hide defaults that ship with a CLI (hidden at start) |
+| `a` | Show / hide items every CLI already has |
 | `/` / `Ctrl+F` | Search (`Enter` keeps, `Esc` clears) |
 | `o` | Open location in file manager |
 | `z` | Open in `$VISUAL` / `$EDITOR` |

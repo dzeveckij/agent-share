@@ -35,6 +35,10 @@ SHORT_NAMES = {cls.id: cls.short for cls in HARNESSES}
 BROKEN_HINT = "Broken links can't be {action}; press f to repair or d to delete."
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
+HINTS = [
+    ("space", "mark"), ("enter", "share"), ("e", "on/off"), ("d", "delete"), ("b", "defaults"), ("a", "in all"),
+    ("/", "search"), ("o", "open"), ("z", "edit"), ("r", "rescan"),
+]
 HELP = [
     ("↑ ↓  PgUp PgDn  Home End", "move"),
     ("← →", "switch CLI tab"),
@@ -46,6 +50,8 @@ HELP = [
     ("f", "repair broken skill links (search “broken” to find them)"),
     ("k", "cycle kind filter"),
     ("s", "cycle sort"),
+    ("b", "show / hide defaults that ship with a CLI"),
+    ("a", "show / hide items every CLI already has"),
     ("/  ctrl+f", "search"),
     ("o", "open location in file manager"),
     ("z", "open in $EDITOR"),
@@ -61,6 +67,8 @@ def default_state(message: str = "") -> dict:
         "cliFilter": "all",
         "kindFilter": "all",
         "sortBy": "name",
+        "showDefaults": False,
+        "hideShared": False,
         "cursor": 0,
         "marked": set(),
         "message": message,
@@ -119,6 +127,15 @@ def build_rows(inv: dict, state: dict) -> List[dict]:
     for res in inv["resources"]:
         if resource_matches(res, state):
             groups.setdefault((res["kind"], res["name"]), []).append(res)
+    if not state["showDefaults"]:
+        groups = {key: items for key, items in groups.items() if not all(r.get("default") for r in items)}
+    if state["hideShared"]:
+        configured = {c["id"] for c in inv["clis"] if c["status"] == "configured"}
+        owners: Dict[Tuple[str, str], set] = {}
+        for res in inv["resources"]:
+            if not res.get("broken"):
+                owners.setdefault((res["kind"], res["name"]), set()).add(res["cliId"])
+        groups = {key: items for key, items in groups.items() if not configured <= owners.get(key, set())}
     rows = [make_row(items) for items in groups.values()]
     sorters = {
         "name": lambda r: (r["name"].lower(), r["kind"]),
@@ -392,10 +409,19 @@ def render_header(inv: dict, state: dict, color) -> List[str]:
         missing = cli_id != "all" and next(c for c in inv["clis"] if c["id"] == cli_id)["status"] == "missing"
         text = f" {label} {count} "
         tabs.append(color["selected"](text) if state["cliFilter"] == cli_id else color["muted"](text) if missing else text)
-    filters = f"kind {color['accent'](state['kindFilter'])}  sort {color['accent'](state['sortBy'])}"
+    filters = f"kind (k) {color['accent'](state['kindFilter'])}  sort (s) {color['accent'](state['sortBy'])}"
     if state["marked"]:
         filters += f"  marked {color['accent'](str(len(state['marked'])))}"
-    lines = [f"{color['title']('agent-share')}  {color['muted']('? help  q quit')}", " ".join(tabs) + "   " + filters]
+    shown = len(build_rows(inv, state))
+    hidden = [
+        f"{count} {label}"
+        for count, label in [
+            (len(build_rows(inv, {**state, "showDefaults": True})) - shown, "defaults hidden (b)"),
+            (len(build_rows(inv, {**state, "hideShared": False})) - shown, "in every CLI hidden (a)"),
+        ]
+        if count
+    ]
+    lines = [f"{color['title']('agent-share')}  {color['muted']('  '.join(['? help  q quit'] + hidden))}", " ".join(tabs) + "   " + filters]
     if state["searchMode"] or state["searchQuery"]:
         cursor = color["selected"](" ") if state["searchMode"] else ""
         lines.append(f"search: {state['searchQuery']}{cursor}")
@@ -509,11 +535,13 @@ def render_screen(inv: dict, state: dict, options: Optional[dict] = None) -> str
     else:
         details = render_details(current_row(rows, state), color, home)
         warnings = [color["warn"]("! " + e) for e in inv["errors"][:3]]
-        room = height - len(lines) - len(details) - len(warnings) - 4
+        room = height - len(lines) - len(details) - len(warnings) - 7 - bool(warnings)
         lines += render_rows(rows, state, room, width, color) + [""] + details
         if warnings:
             lines += [""] + warnings
     lines += ["", state["message"]]
+    if not state["help"] and not state["transfer"]:
+        lines.append("  ".join(f"{color['accent'](key)} {color['muted'](label)}" for key, label in HINTS))
     return "\n".join(fit(line, width) for line in lines) + "\n"
 
 
@@ -580,6 +608,10 @@ def handle_main_key(key: str, inv: dict, rows: List[dict], state: dict, options:
         state.update(kindFilter=cycle(KIND_FILTERS, state["kindFilter"]), cursor=0)
     elif key == "s":
         state.update(sortBy=cycle(SORT_MODES, state["sortBy"]), cursor=0)
+    elif key == "b":
+        state.update(showDefaults=not state["showDefaults"], cursor=0)
+    elif key == "a":
+        state.update(hideShared=not state["hideShared"], cursor=0)
     elif key in ("/", "ctrl+f"):
         state.update(searchMode=True, message="Type to filter; enter keeps the filter, esc clears it.")
     elif key == "escape":
@@ -683,7 +715,7 @@ def run_tui(options: dict):
 
 
 def print_list(inv: dict, args, out=sys.stdout):
-    state = {**default_state(), "cliFilter": args.cli or "all", "kindFilter": args.kind or "all", "searchQuery": args.search or ""}
+    state = {**default_state(), "showDefaults": True, "cliFilter": args.cli or "all", "kindFilter": args.kind or "all", "searchQuery": args.search or ""}
     rows = build_rows(inv, state)
     if args.json:
         items = [r for row in rows for r in row["resources"] if state["cliFilter"] in ("all", r["cliId"])]

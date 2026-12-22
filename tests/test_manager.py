@@ -396,6 +396,17 @@ class TuiTests(Sandbox):
         state["help"] = True
         main.render_screen(inv, state, {"width": 80})
 
+    def test_main_view_fits_height_and_shows_hints(self):
+        for i in range(40):
+            skill(self.h(".pi", "agent", "skills"), f"extra-{i}")
+        os.symlink(self.h("nowhere"), self.h(".claude", "skills", "ghost"))
+        inv = self.inv()
+        for errors in ([], ["one", "two"]):
+            screen = main.render_screen({**inv, "errors": errors}, main.default_state("hi"), {"width": 118, "height": 30})
+            self.assertLessEqual(screen.count("\n"), 29)
+            self.assertIn("space mark  enter share", screen.splitlines()[-1])
+            self.assertIn("r rescan", screen.splitlines()[-1])
+
     def test_space_marks_without_moving(self):
         inv = self.inv()
         state = main.default_state()
@@ -404,6 +415,39 @@ class TuiTests(Sandbox):
         main.handle_main_key("space", inv, rows, state, self.opts, page=10)
         self.assertEqual(state["cursor"], 2)
         self.assertEqual(state["marked"], {r["id"] for r in rows[2]["resources"]})
+
+    def names(self, inv, state):
+        return {(r["kind"], r["name"]) for r in main.build_rows(inv, state)}
+
+    def test_defaults_are_hidden_until_toggled(self):
+        for name in ("pages", "gmail"):
+            write(self.h(".codex", "plugins", "cache", "openai-curated-remote", name, "1.0", ".codex-plugin", "plugin.json"), json.dumps({"name": name}))
+        config = self.h(".codex", "config.toml")
+        inv, state = self.inv(), main.default_state()
+        self.assertIn(("mcp", "node_repl"), self.names(inv, state))
+        self.assertIn(("plugin", "gmail"), self.names(inv, state))
+        write(config, CODEX_CONFIG.replace('"node"', '"/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"'))
+        inv = self.inv()
+        defaults = {("mcp", "node_repl"), ("plugin", "browser"), ("plugin", "pages")}
+        self.assertFalse(defaults & self.names(inv, state))
+        self.assertIn("3 defaults hidden (b)", main.render_screen(inv, state, {"width": 120}))
+        main.handle_main_key("b", inv, main.build_rows(inv, state), state, self.opts, page=10)
+        self.assertLessEqual(defaults, self.names(inv, state))
+
+    def test_default_also_owned_elsewhere_stays_visible(self):
+        write(self.h(".gemini", "config", "plugins", "browser", "plugin.json"), json.dumps({"name": "browser"}))
+        self.assertIn(("plugin", "browser"), self.names(self.inv(), main.default_state()))
+
+    def test_hide_items_every_cli_has(self):
+        inv, state = self.inv(), main.default_state()
+        before = self.names(inv, state)
+        main.handle_main_key("a", inv, main.build_rows(inv, state), state, self.opts, page=10)
+        self.assertEqual(before - self.names(inv, state), {("skill", "shared-skill")})
+        state["cliFilter"] = "claude"
+        self.assertNotIn(("skill", "shared-skill"), self.names(inv, state))
+        os.unlink(self.h(".claude", "skills", "shared-skill"))
+        os.symlink(self.h("nowhere"), self.h(".claude", "skills", "shared-skill"))
+        self.assertIn(("skill", "shared-skill"), self.names(self.inv(), state))
 
     def test_search_typing_q_does_not_quit(self):
         state = main.default_state()
