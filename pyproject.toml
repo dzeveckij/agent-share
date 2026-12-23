@@ -1,0 +1,23 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agent-share"
+version = "0.1.0"
+description = "Share MCP servers, skills, agents and plugins across Claude Code, Codex, Antigravity and Pi from one TUI"
+readme = "readme.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = []
+keywords = ["claude-code", "codex", "antigravity", "mcp", "agent-skills", "tui"]
+
+[project.urls]
+Repository = "https://github.com/dzeveckij/agent-share"
+
+[project.scripts]
+agent-share = "agent_share.main:main"
+
+[tool.hatch.build.targets.sdist]
+include = ["agent_share", "tests"]

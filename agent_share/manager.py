@@ -32,7 +32,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from utils import (
+from .utils import (
     ConfigError,
     compact_path,
     dump_toml,

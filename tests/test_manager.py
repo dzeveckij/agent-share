@@ -11,9 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import main
-import manager
-import utils
+from agent_share import main, manager, utils
 
 CODEX_CONFIG = """# my codex config
 model = "gpt-5"

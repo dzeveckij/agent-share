@@ -11,7 +11,7 @@ import subprocess
 import sys
 from typing import Callable, Dict, List, Optional, Tuple
 
-from manager import (
+from .manager import (
     HARNESSES,
     KINDS,
     ActionError,
@@ -25,7 +25,7 @@ from manager import (
     transfer,
     transfer_preview,
 )
-from utils import ConfigError, compact_path, get_key
+from .utils import ConfigError, compact_path, get_key
 
 KIND_FILTERS = ["all"] + KINDS
 SORT_MODES = ["name", "kind", "cli", "state"]
