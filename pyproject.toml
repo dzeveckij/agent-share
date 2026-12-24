@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agent-share"
-version = "0.1.0"
+version = "0.2.0"
 description = "Share MCP servers, skills, agents and plugins across Claude Code, Codex, Antigravity and Pi from one TUI"
 readme = "readme.md"
 license = "MIT"
