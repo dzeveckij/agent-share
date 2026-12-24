@@ -1157,13 +1157,41 @@ def harness(ctx: Context, cli_id: str) -> Harness:
     raise ActionError(f"Unknown CLI: {cli_id}")
 
 
+def settings_file(options: Optional[dict] = None) -> str:
+    return os.path.join(Context(options).app_dir, "settings.json")
+
+
+def load_settings(options: Optional[dict] = None, errors: Optional[List[str]] = None) -> dict:
+    try:
+        data = read_json(settings_file(options))
+        if not isinstance(data, dict):
+            raise ConfigError(f"{compact_path(settings_file(options))}: expected a JSON object")
+        return data
+    except (ConfigError, OSError, ValueError) as err:
+        if errors is not None:
+            errors.append(f"settings: {err}")
+        return {}
+
+
+def save_settings(options: Optional[dict] = None, **changes):
+    # No app_dir, so no backup: our own preferences must not rotate real config backups away.
+    update_json(settings_file(options), lambda data: data.update(changes))
+
+
+def shown_clis(inv: dict) -> List[dict]:
+    """CLIs the user has not hidden. Hidden ones are still scanned, so safety checks see them."""
+    return [cli for cli in inv["clis"] if not cli.get("hidden")]
+
+
 def inventory(options: Optional[dict] = None) -> dict:
     ctx = Context(options)
     clis, resources, errors = [], [], []
+    hidden = load_settings(options, errors).get("hiddenClis")
+    hidden = hidden if isinstance(hidden, list) else []
     for h in harnesses(ctx):
         found = h.scan(errors)
         resources.extend(found)
-        clis.append(h.info(found))
+        clis.append({**h.info(found), "hidden": h.id in hidden})
     shared_paths: Dict[str, set] = {}
     for res in resources:
         shared_paths.setdefault(res["realPath"], set()).add(res["cliId"])

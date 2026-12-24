@@ -454,6 +454,47 @@ class TuiTests(Sandbox):
         self.assertEqual(state["searchQuery"], "q")
 
 
+class SettingsTests(Sandbox):
+    def test_hidden_cli_and_view_persist(self):
+        inv, state = self.inv(), main.default_state()
+        state["marked"] = {r["id"] for r in inv["resources"]}
+        main.handle_main_key("h", inv, [], state, self.opts, page=10)
+        main.handle_cli_menu_key("4", inv, state, self.opts)
+        self.assertEqual(state["marked"], set())
+        self.assertIn("1 CLIs hidden (h)", main.render_screen(inv, {**state, "cliMenu": None}, {"width": 120}))
+        main.handle_main_key("s", inv, [], state, self.opts, page=10)
+
+        inv, state = self.inv(), main.default_state()
+        main.restore_view(state, self.opts)
+        self.assertEqual(state["sortBy"], "kind")
+        self.assertNotIn("pi", {r["cliId"] for row in main.build_rows(inv, state) for r in row["resources"]})
+        self.assertNotIn("pi", {c["id"] for c in main.transfer_targets(inv, [self.find("claude", "mcp", "paper", inv)[0]])})
+        self.assertTrue(self.find("pi", "skill", "pi-only", inv))
+
+    def test_first_run_asks_once(self):
+        inv, state = self.inv(), main.default_state()
+        main.restore_view(state, self.opts)
+        self.assertEqual(state["cliMenu"], 0)
+        main.handle_cli_menu_key("return", inv, state, self.opts)
+        state = main.default_state()
+        main.restore_view(state, self.opts)
+        self.assertIsNone(state["cliMenu"])
+
+    def test_last_cli_cannot_be_hidden(self):
+        inv, state = self.inv(), main.default_state()
+        state["cliMenu"] = 0
+        for key in "1234":
+            main.handle_cli_menu_key(key, inv, state, self.opts)
+        self.assertEqual([c["id"] for c in manager.shown_clis(self.inv())], ["pi"])
+
+    def test_bad_settings_file_is_reported_not_overwritten(self):
+        path = write(self.h(".agent-share", "settings.json"), "{nope")
+        self.assertTrue(any(e.startswith("settings:") for e in self.inv()["errors"]))
+        with self.assertRaises(utils.ConfigError):
+            manager.save_settings(self.opts, sortBy="kind")
+        self.assertEqual(Path(path).read_text(), "{nope")
+
+
 class SafetyTests(Sandbox):
     def test_codex_broken_link_does_not_break_scan(self):
         os.symlink(self.h("nowhere"), self.h(".agents", "skills", "ghost"))

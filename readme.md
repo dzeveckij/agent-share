@@ -21,6 +21,9 @@ Requires Python 3.11+ on macOS or Linux, no dependencies. Pass `--list` for plai
 - **Delete (`d` / `Delete`)**: press twice to confirm; never follows symlinks.
 - **Repair broken links (`f`)**: relinks a dangling skill symlink to a unique matching skill folder.
 - **Defaults (`b`)**: hides the plugins and `node_repl` MCP server that Codex ships itself until you press `b`.
+- **Hide CLIs (`h`)**: drop the CLIs you don't use from the tabs, list and share dialog. Their files are left alone, and they still count when checking whether a shared skill is safe to delete.
+
+The first run asks which CLIs to show. Hidden CLIs, sort order and the `a` / `b` toggles are remembered in `~/.agent-share/settings.json`.
 
 Before any config file is changed, it is backed up to `~/.agent-share/backups`. Writes are atomic, and Codex `config.toml` is edited in place so comments survive.
 
@@ -33,8 +36,9 @@ Before any config file is changed, it is backed up to `~/.agent-share/backups`. 
 | `e` | Enable / disable | `/` / `Ctrl+F` | Search (`Enter` keeps, `Esc` clears) |
 | `d` / `Delete` | Delete (press twice) | `o` | Open in file manager |
 | `f` | Repair broken skill links | `z` | Open in `$VISUAL` / `$EDITOR` |
-| `Esc` | Clear marks / cancel | `r` | Rescan |
-| `q` / `Ctrl+C` | Quit | `?` | Toggle help |
+| `h` | Show / hide CLIs | `r` | Rescan |
+| `Esc` | Clear marks / cancel | `?` | Toggle help |
+| `q` / `Ctrl+C` | Quit | | |
 
 <details>
 <summary>Where each CLI's files are read from</summary>

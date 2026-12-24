@@ -17,10 +17,13 @@ from .manager import (
     ActionError,
     compact_resource_location,
     inventory,
+    load_settings,
     matching_resources,
     remove_resources,
     repair_link,
+    save_settings,
     set_enabled,
+    shown_clis,
     tool_display_name,
     transfer,
     transfer_preview,
@@ -36,7 +39,7 @@ BROKEN_HINT = "Broken links can't be {action}; press f to repair or d to delete.
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 HINTS = [
-    ("space", "mark"), ("enter", "share"), ("e", "on/off"), ("d", "delete"), ("b", "defaults"), ("a", "in all"),
+    ("space", "mark"), ("enter", "share"), ("e", "on/off"), ("d", "delete"), ("b", "defaults"), ("a", "in all"), ("h", "CLIs"),
     ("/", "search"), ("o", "open"), ("z", "edit"), ("r", "rescan"),
 ]
 HELP = [
@@ -52,6 +55,7 @@ HELP = [
     ("s", "cycle sort"),
     ("b", "show / hide defaults that ship with a CLI"),
     ("a", "show / hide items every CLI already has"),
+    ("h", "choose which CLIs to show (remembered, like s, b and a)"),
     ("/  ctrl+f", "search"),
     ("o", "open location in file manager"),
     ("z", "open in $EDITOR"),
@@ -77,7 +81,18 @@ def default_state(message: str = "") -> dict:
         "deleteConfirm": None,
         "help": False,
         "transfer": None,
+        "cliMenu": None,
     }
+
+
+def restore_view(state: dict, options: dict):
+    saved = load_settings(options)
+    if saved.get("sortBy") in SORT_MODES:
+        state["sortBy"] = saved["sortBy"]
+    for key in ("showDefaults", "hideShared"):
+        state[key] = saved.get(key) is True
+    if "hiddenClis" not in saved:  # first run: ask which CLIs to show
+        state["cliMenu"] = 0
 
 
 def cycle(options: List[str], current: str, delta: int = 1) -> str:
@@ -124,13 +139,14 @@ def make_row(resources: List[dict], home: Optional[str] = None) -> dict:
 
 def build_rows(inv: dict, state: dict) -> List[dict]:
     groups: Dict[Tuple[str, str], List[dict]] = {}
+    shown = {c["id"] for c in shown_clis(inv)}
     for res in inv["resources"]:
-        if resource_matches(res, state):
+        if res["cliId"] in shown and resource_matches(res, state):
             groups.setdefault((res["kind"], res["name"]), []).append(res)
     if not state["showDefaults"]:
         groups = {key: items for key, items in groups.items() if not all(r.get("default") for r in items)}
     if state["hideShared"]:
-        configured = {c["id"] for c in inv["clis"] if c["status"] == "configured"}
+        configured = {c["id"] for c in shown_clis(inv) if c["status"] == "configured"}
         owners: Dict[Tuple[str, str], set] = {}
         for res in inv["resources"]:
             if not res.get("broken"):
@@ -235,7 +251,7 @@ def transfer_targets(inv: dict, selected: List[dict]) -> List[dict]:
     kinds = {r["kind"] for r in selected}
     return [
         cli
-        for cli in inv["clis"]
+        for cli in shown_clis(inv)
         if cli["status"] == "configured" and (kinds <= set(cli["accepts"]) or matching_resources(inv, cli["id"], selected))
     ]
 
@@ -404,7 +420,7 @@ def column_widths(width: int) -> Dict[str, int]:
 
 def render_header(inv: dict, state: dict, color) -> List[str]:
     tabs = []
-    for cli_id, label in [("all", "All")] + [(c["id"], tool_display_name(c["label"])) for c in inv["clis"]]:
+    for cli_id, label in [("all", "All")] + [(c["id"], tool_display_name(c["label"])) for c in shown_clis(inv)]:
         count = len(build_rows(inv, {**state, "cliFilter": cli_id}))
         missing = cli_id != "all" and next(c for c in inv["clis"] if c["id"] == cli_id)["status"] == "missing"
         text = f" {label} {count} "
@@ -418,6 +434,7 @@ def render_header(inv: dict, state: dict, color) -> List[str]:
         for count, label in [
             (len(build_rows(inv, {**state, "showDefaults": True})) - shown, "defaults hidden (b)"),
             (len(build_rows(inv, {**state, "hideShared": False})) - shown, "in every CLI hidden (a)"),
+            (len(inv["clis"]) - len(shown_clis(inv)), "CLIs hidden (h)"),
         ]
         if count
     ]
@@ -516,6 +533,40 @@ def render_transfer(inv: dict, rows: List[dict], state: dict, color, options: di
     return lines
 
 
+def render_cli_menu(inv: dict, state: dict, color) -> List[str]:
+    lines = [color["heading"]("Show CLIs"), color["muted"]("  unchecked = hidden here; nothing in that CLI is changed"), ""]
+    for i, cli in enumerate(inv["clis"]):
+        box = "[ ]" if cli.get("hidden") else color["accent"]("[x]")
+        pointer = color["accent"]("›") if i == state["cliMenu"] else " "
+        note = color["muted"](" not set up") if cli["status"] == "missing" else ""
+        lines.append(f"{pointer} {i + 1}. {box} {color[cli['id']](cli['label'])}{note}")
+    return lines
+
+
+def handle_cli_menu_key(key: str, inv: dict, state: dict, options: dict):
+    clis = inv["clis"]
+    if key in ("escape", "return", "h"):
+        state.update(cliMenu=None, message="")
+        # Saved even when unchanged, so the first-run prompt is not shown again.
+        save_settings(options, hiddenClis=sorted(c["id"] for c in clis if c.get("hidden")))
+    elif key in ("up", "down"):
+        state["cliMenu"] = move(state["cliMenu"], -1 if key == "up" else 1, len(clis))
+    elif key == "space" or (len(key) == 1 and key.isdigit() and key != "0"):
+        idx = state["cliMenu"] if key == "space" else int(key) - 1
+        if idx >= len(clis):
+            return
+        state["cliMenu"] = idx
+        hidden = {c["id"] for c in clis if c.get("hidden")} ^ {clis[idx]["id"]}
+        if len(hidden) == len(clis):
+            state["message"] = "At least one CLI must stay visible."
+            return
+        clis[idx]["hidden"] = clis[idx]["id"] in hidden
+        # Marks are dropped so a later delete can't touch rows that are no longer on screen.
+        state["marked"].clear()
+        state.update(cliFilter="all", cursor=0, message="space/1-9 show or hide a CLI, esc close.")
+        save_settings(options, hiddenClis=sorted(hidden))
+
+
 def render_screen(inv: dict, state: dict, options: Optional[dict] = None) -> str:
     options = options or {}
     color = palette(options.get("color", False))
@@ -530,6 +581,8 @@ def render_screen(inv: dict, state: dict, options: Optional[dict] = None) -> str
         lines += ["", color["muted"]("  Disabling uses each CLI's own switch when it has one (Codex config.toml, Pi settings.json,"),
                   color["muted"]("  Antigravity config.json); otherwise the item is parked in ~/.agent-share/stash."),
                   color["muted"]("  Every config file is backed up to ~/.agent-share/backups before it is changed.")]
+    elif state["cliMenu"] is not None:
+        lines += render_cli_menu(inv, state, color)
     elif state["transfer"]:
         lines += render_transfer(inv, rows, state, color, options)
     else:
@@ -540,7 +593,7 @@ def render_screen(inv: dict, state: dict, options: Optional[dict] = None) -> str
         if warnings:
             lines += [""] + warnings
     lines += ["", state["message"]]
-    if not state["help"] and not state["transfer"]:
+    if not state["help"] and not state["transfer"] and state["cliMenu"] is None:
         lines.append("  ".join(f"{color['accent'](key)} {color['muted'](label)}" for key, label in HINTS))
     return "\n".join(fit(line, width) for line in lines) + "\n"
 
@@ -592,7 +645,7 @@ def handle_main_key(key: str, inv: dict, rows: List[dict], state: dict, options:
         state["cursor"] = max(0, len(rows) - 1)
     elif key in ("left", "right", "tab", "shift+tab"):
         delta = -1 if key in ("left", "shift+tab") else 1
-        state.update(cliFilter=cycle(["all"] + [c["id"] for c in inv["clis"]], state["cliFilter"], delta), cursor=0)
+        state.update(cliFilter=cycle(["all"] + [c["id"] for c in shown_clis(inv)], state["cliFilter"], delta), cursor=0)
     elif key == "space" and row:
         ids = {r["id"] for r in row["resources"]}
         state["marked"] = state["marked"] - ids if ids <= state["marked"] else state["marked"] | ids
@@ -608,10 +661,15 @@ def handle_main_key(key: str, inv: dict, rows: List[dict], state: dict, options:
         state.update(kindFilter=cycle(KIND_FILTERS, state["kindFilter"]), cursor=0)
     elif key == "s":
         state.update(sortBy=cycle(SORT_MODES, state["sortBy"]), cursor=0)
+        save_settings(options, sortBy=state["sortBy"])
     elif key == "b":
         state.update(showDefaults=not state["showDefaults"], cursor=0)
+        save_settings(options, showDefaults=state["showDefaults"])
     elif key == "a":
         state.update(hideShared=not state["hideShared"], cursor=0)
+        save_settings(options, hideShared=state["hideShared"])
+    elif key == "h":
+        state.update(cliMenu=0, message="space/1-9 show or hide a CLI, esc close.")
     elif key in ("/", "ctrl+f"):
         state.update(searchMode=True, message="Type to filter; enter keeps the filter, esc clears it.")
     elif key == "escape":
@@ -669,7 +727,11 @@ class Terminal:
 def run_tui(options: dict):
     state = default_state("Scanning…")
     inv = inventory(options)
-    state["message"] = f"Found {len(inv['resources'])} items across {sum(c['status'] == 'configured' for c in inv['clis'])} CLIs."
+    restore_view(state, options)
+    visible = shown_clis(inv)
+    state["message"] = f"Found {sum(c['count'] for c in visible)} items across {sum(c['status'] == 'configured' for c in visible)} CLIs."
+    if state["cliMenu"] is not None:
+        state["message"] = "Uncheck the CLIs you don't use (space/1-9), then press enter. h reopens this."
     with Terminal() as term:
         last_size = None
         dirty = True
@@ -696,6 +758,8 @@ def run_tui(options: dict):
             try:
                 if state["help"]:
                     state["help"] = False
+                elif state["cliMenu"] is not None:
+                    handle_cli_menu_key(key, inv, state, options)
                 elif state["transfer"]:
                     rescan = handle_transfer_key(key, inv, rows, state, options)
                 elif key == "z":
@@ -715,6 +779,8 @@ def run_tui(options: dict):
 
 
 def print_list(inv: dict, args, out=sys.stdout):
+    # An explicit --cli wins over the saved "hidden" setting.
+    inv = {**inv, "clis": [{**c, "hidden": False} if c["id"] == args.cli else c for c in inv["clis"]]}
     state = {**default_state(), "showDefaults": True, "cliFilter": args.cli or "all", "kindFilter": args.kind or "all", "searchQuery": args.search or ""}
     rows = build_rows(inv, state)
     if args.json:
