@@ -1,5 +1,6 @@
 """Discover, toggle, remove and share MCP servers, skills, agents and plugins
-across Claude Code, Codex, Antigravity (agy) and Pi.
+across Claude Code, Codex, Antigravity (agy), Pi and the CLIs described by the
+FileHarness subclasses.
 
 Every resource is a plain dict:
 
@@ -13,13 +14,14 @@ it is toggled and removed:
                    disabling moves it into ~/.agent-share/stash
     stashed        a resource currently parked in the stash
     json-mcp       an MCP entry in a JSON file (flag: "enabled", "disabled" or None)
-    toml-mcp       a Codex [mcp_servers.<name>] table
+    toml-mcp       a Codex or Grok Build [mcp_servers.<name>] table
     codex-skill    a Codex skill, toggled via [[skills.config]]
     codex-plugin   a Codex plugin, toggled via [plugins."name@marketplace"]
     pi-skill       a Pi skill, toggled via "-<path>" in settings.json "skills"
     pi-package     a Pi package from settings.json "packages"
     agy-plugin     an Antigravity plugin, toggled in ~/.gemini/config/config.json
     claude-plugin  a Claude Code plugin, managed through `claude plugin ...`
+    skill-list     a skill switched off by listing its name in the CLI's settings
 """
 
 import json
@@ -27,6 +29,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -213,31 +216,58 @@ def get_in(data: Any, key_path: List[str]) -> Any:
 
 
 _ENV_REF = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$")
+_BEARER_REF = re.compile(r"^Bearer \$\{([A-Za-z_][A-Za-z0-9_]*)\}$")
 
 
-def mcp_common(cfg: Any) -> dict:
+_FOREIGN_ENV_REF = re.compile(r"\$?\{env:([A-Za-z_][A-Za-z0-9_]*)\}")
+_UPPER_ENV_REF = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")
+ENV_STYLES = {
+    **dict.fromkeys(("cursor", "windsurf", "cline", "devin", "vscode"), "${env:%s}"),
+    **dict.fromkeys(("opencode", "kilo"), "{env:%s}"),
+}
+TRANSPORT_NAMES = {
+    **dict.fromkeys(("copilot", "droid", "crush", "vscode", "augment"), ("type", "stdio", "http", "sse")),
+    **dict.fromkeys(("devin", "kimi"), ("transport", "stdio", "http", "sse")),
+    **dict.fromkeys(("opencode", "kilo"), ("type", "local", "remote", "remote")),
+    "cline": ("type", "stdio", "streamableHttp", "sse"),
+    "gemini": ("type", None, "http", "sse"),
+    "openclaw": ("transport", None, "streamable-http", "sse"),
+}
+
+
+def _sub_refs(pattern: "re.Pattern", style: str, value: Any) -> Any:
+    return json.loads(pattern.sub(lambda m: style % m.group(1), json.dumps(value)))
+
+
+def mcp_common(cfg: Any, source: str = "") -> dict:
     """Normalize an MCP server entry from any harness into a common shape."""
     if not isinstance(cfg, dict):
         raise ActionError("MCP entry is not an object")
+    cfg = _sub_refs(_FOREIGN_ENV_REF, "${%s}", cfg)
     out: Dict[str, Any] = {}
     url = cfg.get("url") or cfg.get("serverUrl") or cfg.get("httpUrl")
     if cfg.get("command"):
+        command, env = cfg["command"], cfg.get("env") or cfg.get("environment")
+        words = command if isinstance(command, list) else [command]
         out["transport"] = "stdio"
-        out["command"] = cfg["command"]
-        if cfg.get("args"):
-            out["args"] = [str(a) for a in cfg["args"]]
-        if cfg.get("env"):
-            out["env"] = {str(k): str(v) for k, v in cfg["env"].items()}
+        out["command"] = words[0]
+        args = words[1:] + list(cfg.get("args") or [])
+        if args:
+            out["args"] = [str(a) for a in args]
+        if env:
+            out["env"] = {str(k): str(v) for k, v in env.items()}
         if cfg.get("cwd"):
             out["cwd"] = cfg["cwd"]
     elif url:
-        out["transport"] = "sse" if cfg.get("type") == "sse" else "http"
+        sse = "sse" in (cfg.get("type"), cfg.get("transport")) or (source == "qwen" and not cfg.get("httpUrl"))
+        out["transport"] = "sse" if sse else "http"
         out["url"] = url
         headers = dict(cfg.get("headers") or cfg.get("http_headers") or {})
         for header, var in (cfg.get("env_http_headers") or {}).items():
             headers[header] = "${" + var + "}"
-        if cfg.get("bearer_token_env_var"):
-            headers["Authorization"] = "Bearer ${" + cfg["bearer_token_env_var"] + "}"
+        bearer = cfg.get("bearer_token_env_var") or cfg.get("bearerTokenEnvVar")
+        if bearer:
+            headers["Authorization"] = "Bearer ${" + bearer + "}"
         if headers:
             out["headers"] = {str(k): str(v) for k, v in headers.items()}
     else:
@@ -260,7 +290,7 @@ def mcp_render(common: dict, target: str) -> dict:
         out = {"url": common["url"]}
         headers = dict(common.get("headers") or {})
         auth = headers.get("Authorization", "")
-        if (m := re.match(r"^Bearer \$\{([A-Za-z_][A-Za-z0-9_]*)\}$", auth)):
+        if (m := _BEARER_REF.match(auth)):
             out["bearer_token_env_var"] = m.group(1)
             headers.pop("Authorization")
         env_headers = {k: _ENV_REF.match(v).group(1) for k, v in headers.items() if _ENV_REF.match(v)}
@@ -283,7 +313,28 @@ def mcp_render(common: dict, target: str) -> dict:
     out = {k: common[k] for k in ("command", "args", "env", "cwd", "url", "headers") if common.get(k)}
     if target == "pi" and common.get("description"):
         out["description"] = common["description"]
-    return out
+    key, *names = TRANSPORT_NAMES.get(target, ("", None, None, None))
+    name = names[("stdio", "http", "sse").index(common["transport"])]
+    if name:
+        out = {key: name, **out}
+    if target in ("opencode", "kilo") and stdio:
+        out["command"] = [out["command"], *out.pop("args", [])]
+        if "env" in out:
+            out["environment"] = out.pop("env")
+    elif target == "copilot":
+        out["tools"] = ["*"]
+    elif target == "zed":
+        out["source"] = "custom"
+    elif target == "windsurf" and not stdio:
+        out["serverUrl"] = out.pop("url")
+    elif target == "qwen" and common["transport"] == "http":
+        out["httpUrl"] = out.pop("url")
+    elif target == "kimi" and (m := _BEARER_REF.match(out.get("headers", {}).get("Authorization", ""))):
+        out["bearerTokenEnvVar"] = m.group(1)
+        out["headers"] = {k: v for k, v in out["headers"].items() if k != "Authorization"}
+        if not out["headers"]:
+            del out["headers"]
+    return _sub_refs(_UPPER_ENV_REF, ENV_STYLES[target], out) if target in ENV_STYLES else out
 
 
 AGY_TOOL_MAP = {
@@ -291,6 +342,7 @@ AGY_TOOL_MAP = {
     "Edit": ["edit_file"], "MultiEdit": ["edit_file"], "Write": ["write_file"],
     "Bash": ["run_command", "manage_task"], "WebSearch": ["search_web"], "WebFetch": ["search_web"],
 }
+WRITE_TOOLS = {"Edit", "MultiEdit", "Write", "NotebookEdit", "Bash"}
 AGY_ALL_TOOLS = ["read_file", "edit_file", "write_file", "run_command", "manage_task", "search_web"]
 
 
@@ -340,10 +392,16 @@ def agent_render(common: dict, target: str) -> Tuple[str, str]:
                     tools.append(mapped)
         fields = {"name": name, "description": desc, "subagent": True, "mainAgent": False, "tools": tools or AGY_ALL_TOOLS}
         return ".md", render_frontmatter(fields, prompt + "\n")
+    if target in ("opencode", "kilo"):
+        return ".md", render_frontmatter({"description": desc, "mode": "subagent"}, prompt + "\n")
     tools = [t for t in (common.get("tools") or []) if t[:1].isupper()]
     fields = {"name": name, "description": desc}
-    if tools:
+    if tools and target == "cursor":
+        fields["readonly"] = not WRITE_TOOLS & set(tools)
+    elif tools and target in ("claude", "pi", "grok", "kimi"):
         fields["tools"] = ", ".join(tools)
+    elif target == "kiro":
+        fields["tools"] = ["*"] if not tools or WRITE_TOOLS & set(tools) else ["read"]
     return ".md", render_frontmatter(fields, prompt + "\n")
 
 
@@ -455,6 +513,7 @@ def pi_skill_control(path: str) -> dict:
     return {"type": "pi-skill", "path": path}
 
 
+NATIVE_SKILLS = ("codex-skill", "pi-skill", "skill-list")
 PI_RESOURCE_TYPES = ("extensions", "skills", "prompts", "themes")
 
 
@@ -470,6 +529,7 @@ class Harness:
     short = ""
     accepts: List[str] = ["mcp", "skill", "agent"]
     agent_ext = ".md"
+    mcp_key: Tuple[str, ...] = ("mcpServers",)
 
     def __init__(self, ctx: Context):
         self.ctx = ctx
@@ -560,7 +620,7 @@ class Harness:
     def agents_in(self, root: str, scope: str) -> List[dict]:
         out = []
         for path in find_files(root, (self.agent_ext,)):
-            name = (read_toml(path).get("name") if path.endswith(".toml") else frontmatter_name(path)) or name_from_path(path)
+            name = (read_toml(path).get("name") if path.endswith(".toml") else frontmatter_name(path)) or os.path.basename(path)[: -len(self.agent_ext)]
             out.append(make_resource(self, "agent", str(name), path, scope, {"type": "stash"}, viaLink=via_link(root, path)))
         return out
 
@@ -580,7 +640,9 @@ class Harness:
         name = self.mcp_name(name)
 
         def put(data):
-            servers = data.setdefault("mcpServers", {})
+            servers = data
+            for key in self.mcp_key:
+                servers = servers.setdefault(key, {})
             if name in servers:
                 raise ActionError(f"MCP server {name} already exists in {self.label}")
             servers[name] = mcp_render(common, self.id)
@@ -639,7 +701,7 @@ class Harness:
             update_json(cfg["file"], lambda d: (get_in(d, cfg["keyPath"]) or {}).pop(cfg["name"], None), self.ctx.app_dir)
         elif ctl["type"] in ("stash", "broken"):
             remove_path(res["path"])
-        elif ctl["type"] in ("codex-skill", "pi-skill"):
+        elif ctl["type"] in NATIVE_SKILLS:
             remove_path(res["path"])
             self.set_native_enabled(res, True)
         else:
@@ -736,21 +798,18 @@ CODEX_DEFAULT_PLUGINS = {
 }
 
 
-class Codex(Harness):
-    id, label, short = "codex", "Codex", "Codex"
-    agent_ext = ".toml"
-
-    def base_dirs(self):
-        return [self.ctx.h(".codex")]
-
+class TomlMcp(Harness):
     @property
     def config_file(self) -> str:
-        return self.ctx.h(".codex", "config.toml")
+        return os.path.join(self.base_dirs()[0], "config.toml")
+
+    def mcp_target(self):
+        return self.config_file
 
     def scan_mcp(self):
         out = self._toml_mcp(self.config_file, "user")
         if self.ctx.has_project:
-            out += self._toml_mcp(self.ctx.p(".codex", "config.toml"), "project")
+            out += self._toml_mcp(self.ctx.p(os.path.basename(self.base_dirs()[0]), "config.toml"), "project")
         return out
 
     def _toml_mcp(self, file: str, scope: str) -> List[dict]:
@@ -759,6 +818,53 @@ class Codex(Harness):
         for res in out:
             res["default"] = res["name"] == "node_repl" and "/cua_node/" in str(res["details"].get("command"))
         return out
+
+    def add_mcp(self, name, common):
+        name = self.mcp_name(name)
+        if name in (read_toml(self.config_file).get("mcp_servers") or {}):
+            raise ActionError(f"MCP server {name} already exists in {self.label}")
+        entry = mcp_render(common, self.id)
+        edit_toml_file(
+            self.config_file,
+            lambda t: toml_text_append(t, dump_toml(entry, ("mcp_servers", name))),
+            lambda d: d.setdefault("mcp_servers", {}).__setitem__(name, entry),
+            self.ctx.app_dir,
+        )
+
+    def set_native_enabled(self, res, enabled):
+        ctl = res["control"]
+        if ctl["type"] != "toml-mcp":
+            return super().set_native_enabled(res, enabled)
+        table = ("mcp_servers", ctl["name"])
+
+        def data_op(d):
+            entry = d["mcp_servers"][ctl["name"]]
+            if enabled:
+                entry.pop("enabled", None)
+            else:
+                entry["enabled"] = False
+
+        def text_op(text):
+            if enabled:
+                return toml_text_drop_key(text, table, "enabled")
+            return toml_text_set(text, table, "enabled", False)
+
+        edit_toml_file(ctl["file"], text_op, data_op, self.ctx.app_dir)
+
+    def remove_native(self, res):
+        ctl = res["control"]
+        if ctl["type"] != "toml-mcp":
+            return super().remove_native(res)
+        table = ("mcp_servers", ctl["name"])
+        edit_toml_file(ctl["file"], lambda t: toml_text_remove(t, table), lambda d: d["mcp_servers"].pop(ctl["name"], None), self.ctx.app_dir)
+
+
+class Codex(TomlMcp):
+    id, label, short = "codex", "Codex", "Codex"
+    agent_ext = ".toml"
+
+    def base_dirs(self):
+        return [self.ctx.h(".codex")]
 
     def _skill_states(self) -> Dict[str, bool]:
         items = (read_toml(self.config_file).get("skills") or {}).get("config") or []
@@ -818,23 +924,7 @@ class Codex(Harness):
 
     def set_native_enabled(self, res, enabled):
         ctl, ctx = res["control"], self.ctx
-        if ctl["type"] == "toml-mcp":
-            table = ("mcp_servers", ctl["name"])
-
-            def data_op(d):
-                entry = d["mcp_servers"][ctl["name"]]
-                if enabled:
-                    entry.pop("enabled", None)
-                else:
-                    entry["enabled"] = False
-
-            def text_op(text):
-                if enabled:
-                    return toml_text_drop_key(text, table, "enabled")
-                return toml_text_set(text, table, "enabled", False)
-
-            edit_toml_file(ctl["file"], text_op, data_op, ctx.app_dir)
-        elif ctl["type"] == "codex-skill":
+        if ctl["type"] == "codex-skill":
             self._set_skill(ctl["skillMd"], enabled)
         elif ctl["type"] == "codex-plugin":
             table = ("plugins", ctl["key"])
@@ -844,6 +934,8 @@ class Codex(Harness):
                 lambda d: d.setdefault("plugins", {}).setdefault(ctl["key"], {}).__setitem__("enabled", enabled),
                 ctx.app_dir,
             )
+        else:
+            super().set_native_enabled(res, enabled)
 
     def _set_skill(self, md: str, enabled: bool):
         real = os.path.realpath(md)
@@ -880,31 +972,16 @@ class Codex(Harness):
 
     def remove_native(self, res):
         ctl = res["control"]
-        if ctl["type"] == "toml-mcp":
-            table = ("mcp_servers", ctl["name"])
-            edit_toml_file(ctl["file"], lambda t: toml_text_remove(t, table), lambda d: d["mcp_servers"].pop(ctl["name"], None), self.ctx.app_dir)
-        elif ctl["type"] == "codex-plugin":
+        if ctl["type"] == "codex-plugin":
             states = read_toml(self.config_file).get("plugins") or {}
             if ctl["key"] in states:
                 edit_toml_file(self.config_file, lambda t: toml_text_remove(t, ("plugins", ctl["key"])), lambda d: d["plugins"].pop(ctl["key"], None), self.ctx.app_dir)
             remove_path(ctl["cacheDir"])
+        else:
+            super().remove_native(res)
 
     def skill_root(self):
         return self.ctx.h(".codex", "skills")
-
-    def mcp_target(self):
-        return self.config_file
-
-    def add_mcp(self, name, common):
-        if name in (read_toml(self.config_file).get("mcp_servers") or {}):
-            raise ActionError(f"MCP server {name} already exists in Codex")
-        entry = mcp_render(common, "codex")
-        edit_toml_file(
-            self.config_file,
-            lambda t: toml_text_append(t, dump_toml(entry, ("mcp_servers", name))),
-            lambda d: d.setdefault("mcp_servers", {}).__setitem__(name, entry),
-            self.ctx.app_dir,
-        )
 
 
 class Antigravity(Harness):
@@ -1143,7 +1220,371 @@ class Pi(Harness):
         return re.sub(r"[^A-Za-z0-9_-]", "_", name)
 
 
-HARNESSES = [ClaudeCode, Codex, Antigravity, Pi]
+class FileHarness(Harness):
+    home = ""
+    project = ""
+    mcp: Tuple[str, ...] = ()
+    project_mcp: Tuple[str, ...] = ()
+    flag: Optional[str] = None
+    skills: Optional[Tuple[str, ...]] = None
+    shared_skills = True
+    nested_skills = False
+    agents = ""
+    off: Dict[str, Tuple[str, Tuple[str, ...]]] = {}
+
+    def base_dirs(self):
+        return [self.ctx.h(self.home)]
+
+    def accepts_kinds(self):
+        return [kind for kind, has in (("mcp", self.mcp), ("skill", self.skill_dirs()), ("agent", self.agents)) if has]
+
+    def scan(self, errors):
+        return super().scan(errors) if self.configured() else stashed_resources(self.ctx, self)
+
+    def key_for(self, file: str) -> Tuple[Tuple[str, ...], Optional[str]]:
+        return self.mcp_key, self.flag
+
+    def scan_mcp(self):
+        files = [(self.ctx.h(f), "user") for f in self.mcp] + [r for f in self.project_mcp for r in self.local(f)]
+        out = []
+        for file, scope in files:
+            key, flag = self.key_for(file)
+            out += self.json_mcp(file, list(key), scope, flag)
+        return self.mark_off(out, "mcp")
+
+    def mcp_target(self):
+        files = [self.ctx.h(f) for f in self.mcp]
+        return next((f for f in files if os.path.exists(f)), files[0])
+
+    def add_mcp(self, name, common):
+        super().add_mcp(name, common)
+        self.set_off("mcp", self.mcp_name(name), False)
+
+    def skill_dirs(self) -> Tuple[str, ...]:
+        return (self.home + "/skills",) if self.skills is None else self.skills
+
+    def skill_root(self):
+        return self.ctx.h(self.skill_dirs()[0])
+
+    def scan_skills(self):
+        roots = [(self.ctx.h(d), "user") for d in self.skill_dirs()]
+        if self.project:
+            roots += self.local(self.project, "skills")
+        if self.shared_skills:
+            roots.append((self.ctx.h(*SHARED_STORE), "user"))
+            roots += [(os.path.join(d, *SHARED_STORE), "project") for d in self.ctx.project_dirs()]
+        control = {"type": "skill-list" if "skill" in self.off else "stash"}
+        found = [r for root, scope in roots for r in self.skills_in(root, scope, self.nested_skills, lambda _: dict(control))]
+        return self.mark_off(found, "skill")
+
+    def agent_dirs(self):
+        if not self.agents:
+            return []
+        return [(self.ctx.h(self.home, self.agents), "user")] + (self.local(self.project, self.agents) if self.project else [])
+
+    def names_off(self, kind: str) -> List[str]:
+        if kind not in self.off:
+            return []
+        file, keys = self.off[kind]
+        path = self.ctx.h(self.home, file)
+        names = get_in(read_toml(path) if file.endswith(".toml") else read_json(path), list(keys))
+        return [n for n in names if isinstance(n, str)] if isinstance(names, list) else []
+
+    def mark_off(self, found: List[dict], kind: str) -> List[dict]:
+        names = {n.lower() for n in self.names_off(kind)}
+        for res in found:
+            if res["name"].lower() in names:
+                res["enabled"] = False
+        return found
+
+    def set_off(self, kind: str, name: str, off: bool):
+        before = self.names_off(kind)
+        names = [n for n in before if n.lower() != name.lower()] + [name] * off
+        if names == before:
+            return
+        file, keys = self.off[kind]
+        path = self.ctx.h(self.home, file)
+
+        def put(data):
+            for key in keys[:-1]:
+                data = data.setdefault(key, {})
+            data[keys[-1]] = names
+
+        if file.endswith(".toml"):
+            edit_toml_file(path, lambda t: toml_text_set(t, keys[:-1], keys[-1], names), put, self.ctx.app_dir)
+        else:
+            update_json(path, put, self.ctx.app_dir)
+
+    def set_enabled(self, res, enabled):
+        ctl = res["control"]
+        if res["kind"] == "mcp" and "mcp" in self.off and ctl["type"] != "stashed":
+            if enabled or not ctl.get("flag"):
+                self.set_off("mcp", res["name"], not enabled)
+            if not enabled and not ctl.get("flag"):
+                return
+        super().set_enabled(res, enabled)
+
+    def set_native_enabled(self, res, enabled):
+        if res["control"]["type"] != "skill-list":
+            return super().set_native_enabled(res, enabled)
+        self.set_off("skill", res["name"], not enabled)
+
+    def remove(self, res):
+        super().remove(res)
+        if res["kind"] == "mcp" and res["control"]["type"] != "stashed":
+            self.set_off("mcp", res["name"], False)
+
+
+class Cursor(FileHarness):
+    id, label, short = "cursor", "Cursor", "Cursor"
+    home = project = ".cursor"
+    mcp = project_mcp = (".cursor/mcp.json",)
+    agents = "agents"
+
+
+class GeminiCli(FileHarness):
+    id, label, short = "gemini", "Gemini CLI", "Gemini"
+    home = project = ".gemini"
+    mcp = project_mcp = (".gemini/settings.json",)
+    agents = "agents"
+    off = {"mcp": ("settings.json", ("mcp", "excluded")), "skill": ("settings.json", ("skills", "disabled"))}
+
+    def base_dirs(self):
+        return [self.ctx.h(".gemini", "settings.json")]
+
+
+class CopilotCli(FileHarness):
+    id, label, short = "copilot", "GitHub Copilot CLI", "Copilot"
+    home, project = ".copilot", ".github"
+    mcp, project_mcp = (".copilot/mcp-config.json",), (".github/mcp.json",)
+    agents, agent_ext = "agents", ".agent.md"
+    off = {"mcp": ("settings.json", ("disabledMcpServers",)), "skill": ("settings.json", ("disabledSkills",))}
+
+
+class OpenCode(FileHarness):
+    id, label, short = "opencode", "OpenCode", "OpenCode"
+    home, project = ".config/opencode", ".opencode"
+    mcp = (".config/opencode/opencode.jsonc", ".config/opencode/opencode.json")
+    project_mcp = ("opencode.jsonc", "opencode.json", ".opencode/opencode.jsonc", ".opencode/opencode.json")
+    agents = "agents"
+
+    def key_for(self, file):
+        servers = get_in(read_json(file), ["mcp", "servers"])
+        native = isinstance(servers, dict) and not {"type", "command", "url"} & set(servers)
+        return (("mcp", "servers"), "disabled") if native else (("mcp",), "enabled")
+
+    @property
+    def mcp_key(self):
+        return self.key_for(self.mcp_target())[0]
+
+
+class KiloCode(FileHarness):
+    id, label, short = "kilo", "Kilo Code", "Kilo"
+    home, project = ".config/kilo", ".kilo"
+    mcp = (".config/kilo/kilo.jsonc", ".config/kilo/kilo.json")
+    project_mcp = (".kilo/kilo.jsonc", ".kilo/kilo.json")
+    mcp_key, flag = ("mcp",), "enabled"
+    skills = (".kilo/skills", ".kilocode/skills")
+    agents = "agents"
+
+
+VSCODE_USER = "Library/Application Support/Code/User" if sys.platform == "darwin" else ".config/Code/User"
+
+
+class VSCode(FileHarness):
+    id, label, short = "vscode", "VS Code", "VSCode"
+    home, project = VSCODE_USER, ""
+    mcp, project_mcp = (VSCODE_USER + "/mcp.json",), (".vscode/mcp.json",)
+    mcp_key = ("servers",)
+    skills, shared_skills = (), False
+
+
+class Cline(FileHarness):
+    id, label, short = "cline", "Cline", "Cline"
+    home, project = ".cline", ".cline"
+    extension = VSCODE_USER + "/globalStorage/saoudrizwan.claude-dev"
+    mcp = (".cline/data/settings/cline_mcp_settings.json", extension + "/settings/cline_mcp_settings.json")
+    flag = "disabled"
+
+    def base_dirs(self):
+        return [self.ctx.h(self.home), self.ctx.h(self.extension)]
+
+
+class Windsurf(FileHarness):
+    id, label, short = "windsurf", "Windsurf", "Windsurf"
+    home, project = ".codeium/windsurf", ".windsurf"
+    mcp, flag = (".codeium/windsurf/mcp_config.json",), "disabled"
+
+
+class Zed(FileHarness):
+    id, label, short = "zed", "Zed", "Zed"
+    home = ".config/zed"
+    mcp, project_mcp = (".config/zed/settings.json",), (".zed/settings.json",)
+    mcp_key, flag = ("context_servers",), "enabled"
+    skills = ()
+
+
+class Amp(FileHarness):
+    id, label, short = "amp", "Amp", "Amp"
+    home = ".config/amp"
+    mcp, project_mcp = (".config/amp/settings.json", ".config/amp/settings.jsonc"), (".amp/settings.json",)
+    mcp_key = ("amp.mcpServers",)
+    skills = (".config/amp/skills", ".config/agents/skills")
+
+
+class Droid(FileHarness):
+    id, label, short = "droid", "Factory Droid", "Droid"
+    home = project = ".factory"
+    mcp = project_mcp = (".factory/mcp.json",)
+    flag, agents, nested_skills = "disabled", "droids", True
+    off = {"skill": ("settings.json", ("disabledSkills",))}
+
+
+class Kiro(FileHarness):
+    id, label, short = "kiro", "Kiro", "Kiro"
+    home = project = ".kiro"
+    mcp = project_mcp = (".kiro/settings/mcp.json",)
+    flag, agents = "disabled", "agents"
+
+
+class QwenCode(FileHarness):
+    id, label, short = "qwen", "Qwen Code", "Qwen"
+    home = project = ".qwen"
+    mcp = project_mcp = (".qwen/settings.json",)
+    agents = "agents"
+    off = {"mcp": ("settings.json", ("mcp", "excluded")), "skill": ("settings.json", ("skills", "disabled"))}
+
+
+class KimiCode(FileHarness):
+    id, label, short = "kimi", "Kimi Code", "Kimi"
+    home = project = ".kimi-code"
+    mcp = project_mcp = (".kimi-code/mcp.json",)
+    flag, agents = "enabled", "agents"
+
+
+class GrokBuild(FileHarness, TomlMcp):
+    id, label, short = "grok", "Grok Build", "Grok"
+    home = project = ".grok"
+    mcp, agents = (".grok/config.toml",), "agents"
+    off = {"mcp": ("config.toml", ("disabled_mcp_servers",)), "skill": ("config.toml", ("skills", "disabled"))}
+
+    def scan_mcp(self):
+        return self.mark_off(TomlMcp.scan_mcp(self), "mcp")
+
+    def mcp_name(self, name):
+        return re.sub(r"[^A-Za-z0-9_-]", "_", name)
+
+
+class OhMyPi(FileHarness):
+    id, label, short = "omp", "OMP", "OMP"
+    home, project = ".omp/agent", ".omp"
+    mcp, project_mcp = (".omp/agent/mcp.json",), (".omp/mcp.json",)
+    flag, agents = "enabled", "agents"
+    off = {"mcp": ("mcp.json", ("disabledServers",))}
+
+
+class Crush(FileHarness):
+    id, label, short = "crush", "Crush", "Crush"
+    home, project = ".config/crush", ".crush"
+    mcp, project_mcp = (".config/crush/crush.json",), ("crush.json", ".crush.json")
+    mcp_key, flag = ("mcp",), "disabled"
+    off = {"skill": ("crush.json", ("options", "disabled_skills"))}
+
+
+class Junie(FileHarness):
+    id, label, short = "junie", "Junie", "Junie"
+    home = project = ".junie"
+    mcp = project_mcp = (".junie/mcp/mcp.json",)
+    agents = "agents"
+
+
+class Devin(FileHarness):
+    id, label, short = "devin", "Devin", "Devin"
+    home, project = ".config/devin", ".devin"
+    mcp, project_mcp = (".config/devin/mcp_config.json",), (".devin/mcp_config.json",)
+    flag = "disabled"
+
+
+class Auggie(FileHarness):
+    id, label, short = "augment", "Augment", "Augment"
+    home = project = ".augment"
+    mcp = project_mcp = (".augment/settings.json",)
+    agents = "agents"
+
+
+class OpenClaw(FileHarness):
+    id, label, short = "openclaw", "OpenClaw", "OpenClaw"
+    home = ".openclaw"
+    mcp = (".openclaw/openclaw.json",)
+    mcp_key, flag = ("mcp", "servers"), "enabled"
+
+
+class OpenHands(FileHarness):
+    id, label, short = "openhands", "OpenHands", "OpenHands"
+    home = project = ".openhands"
+    mcp, flag = (".openhands/mcp.json",), "enabled"
+
+
+
+
+class Goose(FileHarness):
+    id, label, short = "goose", "Goose", "Goose"
+    home, project = ".config/goose", ".goose"
+
+
+class Hermes(FileHarness):
+    id, label, short = "hermes", "Hermes", "Hermes"
+    home = ".hermes"
+    shared_skills, nested_skills = False, True
+
+    def scan_skills(self):
+        found = super().scan_skills()
+        manifest = Path(self.ctx.h(".hermes/skills/.bundled_manifest"))
+        bundled = {line.split(":")[0] for line in manifest.read_text("utf-8").splitlines()} if manifest.is_file() else set()
+        for res in found:
+            res["default"] = res["name"] in bundled
+        return found
+
+
+class MistralVibe(FileHarness):
+    id, label, short = "vibe", "Mistral Vibe", "Vibe"
+    home = project = ".vibe"
+
+
+class CommandCode(FileHarness):
+    id, label, short = "commandcode", "Command Code", "CmdCode"
+    home = project = ".commandcode"
+
+
+class Qoder(FileHarness):
+    id, label, short = "qoder", "Qoder", "Qoder"
+    home = project = ".qoder"
+
+
+class Continue(FileHarness):
+    id, label, short = "continue", "Continue", "Continue"
+    home = project = ".continue"
+    shared_skills = False
+
+
+class Trae(FileHarness):
+    id, label, short = "trae", "Trae", "Trae"
+    home = project = ".trae"
+    shared_skills = False
+
+
+class CodeBuddy(FileHarness):
+    id, label, short = "codebuddy", "CodeBuddy", "CodeBuddy"
+    home = project = ".codebuddy"
+    shared_skills = False
+
+
+HARNESSES = [
+    ClaudeCode, Codex, Antigravity, Pi,
+    Cursor, GeminiCli, CopilotCli, OpenCode, KiloCode, VSCode, Cline, Windsurf, Zed, Amp, Droid, Kiro, QwenCode,
+    KimiCode, GrokBuild, OhMyPi, Crush, Junie, Devin, Auggie, OpenClaw, OpenHands,
+    Goose, Hermes, MistralVibe, CommandCode, Qoder, Continue, Trae, CodeBuddy,
+]
 
 
 def harnesses(ctx: Context) -> List[Harness]:
@@ -1190,6 +1631,8 @@ def inventory(options: Optional[dict] = None) -> dict:
     hidden = hidden if isinstance(hidden, list) else []
     for h in harnesses(ctx):
         found = h.scan(errors)
+        if isinstance(h, FileHarness) and not found and not h.configured():
+            continue
         resources.extend(found)
         clis.append({**h.info(found), "hidden": h.id in hidden})
     shared_paths: Dict[str, set] = {}
@@ -1218,12 +1661,26 @@ def set_enabled(res: dict, enabled: bool, inv: dict, options: Optional[dict] = N
     if res["enabled"] == enabled:
         return f"{res['name']} already {'enabled' if enabled else 'disabled'}"
     ctl = res["control"]
-    if ctl["type"] == "stash" and not enabled and not res["linked"]:
+    if ctl["type"] == "stash" and not enabled and not res["linked"] and not res.get("wholeFolder"):
         others = [r["cliLabel"] for r in inv["resources"] if r["realPath"] == res["realPath"] and r["id"] != res["id"]]
         if others:
             raise ActionError(f"{res['name']} lives in a folder shared with {', '.join(sorted(set(others)))}; {res['cliLabel']} cannot hide it on its own")
     harness(ctx, res["cliId"]).set_enabled(res, enabled)
     return f"{'Enabled' if enabled else 'Disabled'} {res['name']} in {res['cliLabel']}"
+
+
+def disable_plan(selected: List[dict], inv: dict) -> List[dict]:
+    chosen = {r["id"] for r in selected}
+    plan, parked = [], set()
+    for res in selected:
+        users = [r for r in inv["resources"] if r["realPath"] == res["realPath"] and r["kind"] == res["kind"]]
+        owner = next((r for r in users if not r["linked"] and r["control"]["type"] == "stash"), None)
+        if res["linked"] or not owner or len(users) == 1 or any(r["id"] not in chosen for r in users):
+            plan.append(res)
+        elif res["realPath"] not in parked:
+            parked.add(res["realPath"])
+            plan.append({**owner, "wholeFolder": True})
+    return plan
 
 
 def remove_resources(selected: List[dict], inv: dict, options: Optional[dict] = None) -> List[str]:
@@ -1241,7 +1698,7 @@ def remove_resources(selected: List[dict], inv: dict, options: Optional[dict] = 
             users = [r for r in inv["resources"] if r["realPath"] == res["realPath"] and r["kind"] == res["kind"]]
             if any(r["id"] not in selected_ids for r in users):
                 same_folder = [r for r in users if r["path"] == res["path"] and r["id"] not in selected_ids]
-                if same_folder and res["control"]["type"] in ("codex-skill", "pi-skill"):
+                if same_folder and res["control"]["type"] in NATIVE_SKILLS:
                     owner.set_native_enabled(res, False)
                     messages.append(f"Hid shared {res['name']} from {res['cliLabel']}")
                     continue
@@ -1285,7 +1742,7 @@ def transfer(res: dict, target_id: str, inv: dict, options: Optional[dict] = Non
         value = res["details"]
         if res["control"]["type"] == "stashed":
             value = res["control"]["entry"]["config"]["value"]
-        target.add_mcp(res["name"], mcp_common(value))
+        target.add_mcp(res["name"], mcp_common(value, res["cliId"]))
     elif res["kind"] == "skill":
         transfer_skill(ctx, res, target)
     elif res["kind"] == "agent":
@@ -1334,11 +1791,13 @@ def skill_plan(ctx: Context, res: dict, target: Harness) -> Tuple[str, bool]:
 def agent_plan(res: dict, target: Harness) -> Tuple[str, str]:
     """(destination, file content) in the target's agent format."""
     source = res["realPath"]
-    common = agent_common(source)
-    same_format = source.endswith(target.agent_ext) and target.id != "agy" and res["cliId"] != "agy"
-    ext, body = (target.agent_ext, Path(source).read_text(encoding="utf-8")) if same_format else agent_render(common, target.id)
+    common = {**agent_common(source), "name": res["name"]}
+    if isinstance(target, FileHarness):
+        common["name"] = re.sub(r"[^a-z0-9_-]+", "-", res["name"].lower())
+    same_format = {target.id, res["cliId"]} == {"claude", "pi"}
+    body = Path(source).read_text(encoding="utf-8") if same_format else agent_render(common, target.id)[1]
     stem = re.sub(r"[^A-Za-z0-9_.-]", "-", common["name"]) or name_from_path(source)
-    return os.path.join(target.agent_root(), stem + ext), body
+    return os.path.join(target.agent_root(), stem + target.agent_ext), body
 
 
 def transfer_skill(ctx: Context, res: dict, target: Harness):

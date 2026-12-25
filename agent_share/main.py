@@ -16,6 +16,7 @@ from .manager import (
     KINDS,
     ActionError,
     compact_resource_location,
+    disable_plan,
     inventory,
     load_settings,
     matching_resources,
@@ -146,12 +147,15 @@ def build_rows(inv: dict, state: dict) -> List[dict]:
     if not state["showDefaults"]:
         groups = {key: items for key, items in groups.items() if not all(r.get("default") for r in items)}
     if state["hideShared"]:
-        configured = {c["id"] for c in shown_clis(inv) if c["status"] == "configured"}
+        configured = [c for c in shown_clis(inv) if c["status"] == "configured"]
         owners: Dict[Tuple[str, str], set] = {}
         for res in inv["resources"]:
             if not res.get("broken"):
                 owners.setdefault((res["kind"], res["name"]), set()).add(res["cliId"])
-        groups = {key: items for key, items in groups.items() if not configured <= owners.get(key, set())}
+        groups = {
+            key: items for key, items in groups.items()
+            if any(c["id"] not in owners.get(key, set()) for c in configured if key[0] in c["accepts"] or key[0] == "plugin")
+        }
     rows = [make_row(items) for items in groups.values()]
     sorters = {
         "name": lambda r: (r["name"].lower(), r["kind"]),
@@ -208,7 +212,7 @@ def toggle_selected(inv: dict, rows: List[dict], state: dict, options: dict) -> 
         state["message"] = BROKEN_HINT.format(action="toggled")
         return False
     target = not all(r["enabled"] for r in selected)
-    pending = [r for r in selected if r["enabled"] != target]
+    pending = [r for r in (selected if target else disable_plan(selected, inv)) if r["enabled"] != target]
     done, failures = run_each(pending, lambda r: set_enabled(r, target, inv, options))
     state["message"] = summarize("Enabled" if target else "Disabled", done, failures)
     return done > 0
@@ -358,7 +362,9 @@ def palette(enabled: bool) -> Dict[str, Callable[[str], str]]:
     def wrap(code: str) -> Callable[[str], str]:
         return (lambda v: f"\x1b[{code}m{v}\x1b[0m") if enabled else (lambda v: v)
 
+    hues = ("35", "33", "94", "92", "95", "96", "93", "38;5;208", "38;5;141", "38;5;43")
     return {
+        **{cli_id: wrap(hues[i % len(hues)]) for i, cli_id in enumerate(SHORT_NAMES)},
         "accent": wrap("36"), "heading": wrap("1"), "kind": wrap("35"), "muted": wrap("2"),
         "ok": wrap("32"), "warn": wrap("33"), "err": wrap("31"), "selected": wrap("7"), "title": wrap("1;36"),
         "claude": wrap("38;5;209"), "codex": wrap("32"), "agy": wrap("34"), "pi": wrap("36"),
@@ -413,12 +419,12 @@ def tools_label(row: dict, color) -> str:
 
 def column_widths(width: int) -> Dict[str, int]:
     name = max(14, min(36, width // 4))
-    tools = 22
+    tools = max(22, width // 5)
     location = max(10, width - (2 + 5 + 4 + name + 1 + 7 + 7 + tools + 1))
     return {"name": name, "tools": tools, "location": location}
 
 
-def render_header(inv: dict, state: dict, color) -> List[str]:
+def render_header(inv: dict, state: dict, color, width: int) -> List[str]:
     tabs = []
     for cli_id, label in [("all", "All")] + [(c["id"], tool_display_name(c["label"])) for c in shown_clis(inv)]:
         count = len(build_rows(inv, {**state, "cliFilter": cli_id}))
@@ -438,7 +444,12 @@ def render_header(inv: dict, state: dict, color) -> List[str]:
         ]
         if count
     ]
-    lines = [f"{color['title']('agent-share')}  {color['muted']('  '.join(['? help  q quit'] + hidden))}", " ".join(tabs) + "   " + filters]
+    lines = [f"{color['title']('agent-share')}  {color['muted']('  '.join(['? help  q quit'] + hidden))}", tabs[0]]
+    for part in tabs[1:] + ["  " + filters]:
+        if visible_len(lines[-1]) + 1 + visible_len(part) <= width:
+            lines[-1] += " " + part
+        else:
+            lines.append(part)
     if state["searchMode"] or state["searchQuery"]:
         cursor = color["selected"](" ") if state["searchMode"] else ""
         lines.append(f"search: {state['searchQuery']}{cursor}")
@@ -489,13 +500,14 @@ def render_details(row: Optional[dict], color, home: Optional[str] = None) -> Li
         extra = ""
         if res.get("sharedWith"):
             extra = color["muted"](f"  shared with {', '.join(SHORT_NAMES.get(c, c) for c in res['sharedWith'])}")
-        cli = color[res["cliId"]](tool_display_name(res["cliLabel"]).ljust(7))
+        cli = color[res["cliId"]](tool_display_name(res["cliLabel"]).ljust(9))
         status = state_label(res["enabled"], color, res.get("broken", False))
         lines.append(f"  {cli} {status}  {color['muted'](res['scope'].ljust(8))} {where}{extra}")
     if row["kind"] == "mcp":
         res = row["resources"][0]
         details = res["details"] if isinstance(res["details"], dict) else {}
-        target = details.get("command") or details.get("url") or details.get("serverUrl") or ""
+        target = details.get("command") or details.get("url") or details.get("serverUrl") or details.get("httpUrl") or ""
+        target = " ".join(map(str, target)) if isinstance(target, list) else target
         args = " ".join(str(a) for a in details.get("args", []) or [])
         if target:
             lines.append(color["muted"](f"  runs: {target} {args}".rstrip()))
@@ -529,8 +541,15 @@ def render_transfer(inv: dict, rows: List[dict], state: dict, color, options: di
             note = color["warn"](f" can't take {unsupported[0]['kind']}s") if unsupported else color["ok"](" add") + color["muted"](f" → {compact_path(preview)}" if preview else "")
         else:
             note = ""
-        lines.append(f"{pointer} {i + 1}. {box} {color[cli['id']](cli['label'])}{note}")
+        lines.append(f"{pointer} {i + 1:>2}. {box} {color[cli['id']](cli['label'])}{note}")
     return lines
+
+
+def scrolled(lines: List[str], cursor: int, room: int) -> List[str]:
+    head, items = lines[:3], lines[3:]
+    room = max(1, room - 3)
+    start = max(0, min(cursor - room // 2, len(items) - room))
+    return head + items[start : start + room]
 
 
 def render_cli_menu(inv: dict, state: dict, color) -> List[str]:
@@ -539,7 +558,7 @@ def render_cli_menu(inv: dict, state: dict, color) -> List[str]:
         box = "[ ]" if cli.get("hidden") else color["accent"]("[x]")
         pointer = color["accent"]("›") if i == state["cliMenu"] else " "
         note = color["muted"](" not set up") if cli["status"] == "missing" else ""
-        lines.append(f"{pointer} {i + 1}. {box} {color[cli['id']](cli['label'])}{note}")
+        lines.append(f"{pointer} {i + 1:>2}. {box} {color[cli['id']](cli['label'])}{note}")
     return lines
 
 
@@ -575,18 +594,21 @@ def render_screen(inv: dict, state: dict, options: Optional[dict] = None) -> str
     home = options.get("homeDir")
     rows = build_rows(inv, state)
     clamp_cursor(state, rows)
-    lines = render_header(inv, state, color) + [""]
+    lines = render_header(inv, state, color, width) + [""]
     if state["help"]:
         lines += [color["heading"]("Keys")] + [f"  {color['accent'](k.ljust(26))} {v}" for k, v in HELP]
-        lines += ["", color["muted"]("  Disabling uses each CLI's own switch when it has one (Codex config.toml, Pi settings.json,"),
-                  color["muted"]("  Antigravity config.json); otherwise the item is parked in ~/.agent-share/stash."),
+        lines += ["", color["muted"]("  Disabling uses each CLI's own switch when it has one (such as Codex config.toml or Pi"),
+                  color["muted"]("  settings.json); otherwise the item is parked in ~/.agent-share/stash."),
                   color["muted"]("  Every config file is backed up to ~/.agent-share/backups before it is changed.")]
     elif state["cliMenu"] is not None:
-        lines += render_cli_menu(inv, state, color)
+        lines += scrolled(render_cli_menu(inv, state, color), state["cliMenu"], height - len(lines) - 3)
     elif state["transfer"]:
-        lines += render_transfer(inv, rows, state, color, options)
+        lines += scrolled(render_transfer(inv, rows, state, color, options), state["transfer"]["cursor"], height - len(lines) - 3)
     else:
         details = render_details(current_row(rows, state), color, home)
+        most = max(6, height // 3)
+        if len(details) > most:
+            details = details[: most - 1] + [color["muted"](f"  +{len(details) - most + 1} more")]
         warnings = [color["warn"]("! " + e) for e in inv["errors"][:3]]
         room = height - len(lines) - len(details) - len(warnings) - 7 - bool(warnings)
         lines += render_rows(rows, state, room, width, color) + [""] + details
@@ -801,7 +823,7 @@ def parse_args(argv: Optional[List[str]] = None):
     parser = argparse.ArgumentParser(prog="agent-share", description=__doc__)
     parser.add_argument("--list", action="store_true", help="print the inventory and exit")
     parser.add_argument("--json", action="store_true", help="print the inventory as JSON and exit")
-    parser.add_argument("--cli", choices=["claude", "codex", "agy", "pi"], help="only show one CLI (with --list/--json)")
+    parser.add_argument("--cli", choices=list(SHORT_NAMES), metavar="CLI", help=f"only show one CLI (with --list/--json): {', '.join(SHORT_NAMES)}")
     parser.add_argument("--kind", choices=KINDS, help="only show one kind (with --list/--json)")
     parser.add_argument("--search", help="filter by text (with --list/--json)")
     parser.add_argument("--cwd", help="project directory to scan for project-level assets (default: current directory)")

@@ -5,13 +5,13 @@ build-backend = "hatchling.build"
 [project]
 name = "agent-share"
 version = "0.2.0"
-description = "Share MCP servers, skills, agents and plugins across Claude Code, Codex, Antigravity and Pi from one TUI"
+description = "Share MCP servers, skills, agents and plugins across Claude Code, Codex, Cursor, Copilot, OpenCode and 29 more coding agents from one TUI"
 readme = "readme.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = []
-keywords = ["claude-code", "codex", "antigravity", "mcp", "agent-skills", "tui"]
+keywords = ["claude-code", "codex", "antigravity", "cursor", "copilot", "opencode", "gemini-cli", "mcp", "agent-skills", "tui"]
 
 [project.urls]
 Repository = "https://github.com/dzeveckij/agent-share"
